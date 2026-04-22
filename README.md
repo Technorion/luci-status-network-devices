@@ -5,33 +5,32 @@
 Пакет добавляет:
 - список устройств с именем, IPv4, MAC и типом подключения;
 - определение `LAN / Wi-Fi / via <mesh/downstream node>`;
-- отдельную вкладку `Узлы mesh-сети`;
+- вкладку `Узлы mesh-сети`;
 - переименование и удаление через `Постоянную аренду`;
 - быстрый маршрут устройства через существующие секции ZeroBlock;
-- историю трафика по окнам `1 час / 24 часа / 7 дней`;
-- показ offline-устройств только из статических DHCP-записей.
+- историю трафика `1 час / 24 часа / 7 дней`;
+- показ offline-устройств только из static DHCP.
 
-## Содержимое репозитория
+## Структура репозитория
 
-- `src/` — исходники пакета;
-- `packaging/build_ipk.py` — сборка `.ipk`;
-- `dist/` — готовые пакеты после сборки.
+- `src/` — исходники вкладки
+- `packaging/build_ipk.py` — сборка `.ipk` для OpenWrt 24.10 и старше
+- `packaging/build_apk.py` — сборка `.apk` для OpenWrt 25.12 и новее
+- `APK_INSTALL.md` — короткая инструкция по установке `.apk`
 
 ## Зависимости на роутере
 
-Пакет рассчитывает на наличие:
 - `luci-base`
 - `rpcd`
 - `rpcd-mod-file`
 - `iwinfo`
 - `uclient-fetch`
 
-## Сборка пакета
+## Сборка пакетов
 
-Требования на машине сборки:
-- Python 3
+Требование: Python 3.
 
-Команда:
+### IPK для OpenWrt 24.10 и старше
 
 ```powershell
 python .\packaging\build_ipk.py
@@ -41,7 +40,28 @@ python .\packaging\build_ipk.py
 - `dist/luci-status-network-devices_<version>_all.ipk`
 - `dist/luci-status-network-devices_<version>_all.ipk.sha256`
 
-## Установка на роутер
+### APK для OpenWrt 25.12 и новее
+
+Unsigned сборка:
+
+```powershell
+python .\packaging\build_apk.py
+```
+
+Подписанная сборка:
+
+```powershell
+python .\packaging\build_apk.py --sign-key <private-key> --pubkey-name <name>.rsa.pub --pubkey-out .\dist\<name>.rsa.pub
+```
+
+Результат:
+- `dist/luci-status-network-devices-<version>.apk`
+- `dist/luci-status-network-devices-<version>.apk.sha256`
+- публичный ключ `.rsa.pub`, если указан `--pubkey-out`
+
+## Установка
+
+### OpenWrt 24.10 и старше
 
 Через LuCI:
 1. `Система -> Программное обеспечение`
@@ -54,15 +74,25 @@ python .\packaging\build_ipk.py
 opkg install /tmp/luci-status-network-devices_<version>_all.ipk
 ```
 
-## Важные замечания
+### OpenWrt 25.12 и новее
 
-- Shell-файлы должны оставаться в LF, не в CRLF.
-- Перед публичной публикацией определитесь с лицензией и добавьте её в репозиторий.
-- Если вы меняете функционал вкладки, пересобирайте `.ipk` с новой версией.
+Сначала добавить публичный ключ подписи в:
 
-## Проверка пакета
+- `/etc/apk/keys/`
 
-Минимальная локальная проверка:
+Потом установить `.apk` через LuCI или shell:
+
+```sh
+apk add /tmp/luci-status-network-devices-<version>.apk
+```
+
+Готовая короткая инструкция лежит в:
+
+- `APK_INSTALL.md`
+
+## Проверка пакетов
+
+### IPK
 
 ```powershell
 tar -tf .\dist\luci-status-network-devices_<version>_all.ipk
@@ -73,8 +103,20 @@ tar -tf .\dist\luci-status-network-devices_<version>_all.ipk
 - `./data.tar.gz`
 - `./control.tar.gz`
 
-Проверка на роутере:
+### APK
 
-```sh
-opkg install --noaction /tmp/luci-status-network-devices_<version>_all.ipk
+```powershell
+tar -tf .\dist\luci-status-network-devices-<version>.apk
 ```
+
+Ожидается:
+- `.SIGN.RSA...` для подписанного пакета
+- `.PKGINFO`
+- `.post-install`
+- payload-файлы пакета
+
+## Примечания
+
+- shell-файлы должны оставаться в LF
+- при изменении функционала повышайте версию пакета
+- для `apk` установка через LuCI требует доверенного ключа в `/etc/apk/keys/`

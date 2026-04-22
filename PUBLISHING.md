@@ -1,56 +1,61 @@
 # Публикация на GitHub
 
-## Что нужно заранее
+## Что публиковать
 
-1. Установить Git на Windows.
-2. Создать пустой репозиторий на GitHub.
-3. Решить, будет репозиторий публичным или приватным.
-4. Решить, будете ли вы хранить `.ipk` в репозитории или только в GitHub Releases.
+В репозитории хранятся:
+- исходники вкладки;
+- сборщики `build_ipk.py` и `build_apk.py`;
+- инструкции.
 
-Рекомендуемый вариант:
-- исходники хранить в репозитории;
-- `.ipk` выкладывать как Releases.
+Готовые пакеты лучше выкладывать как GitHub Releases, а не коммитить в репозиторий постоянно.
 
-## Минимальный сценарий
-
-Открыть терминал в корне этой папки и выполнить:
+## Базовый цикл
 
 ```powershell
-git init
 git add .
-git commit -m "Initial commit"
-git branch -M main
-git remote add origin https://github.com/<USERNAME>/<REPO>.git
-git push -u origin main
+git commit -m "Update package"
+git push
 ```
 
-## Если нужен новый релиз
+## Если меняется версия пакета
 
-1. Поднять `DEFAULT_VERSION` в `packaging/build_ipk.py`.
-2. Собрать пакет:
+1. Поднять `DEFAULT_VERSION` в нужном сборщике:
+   - `packaging/build_ipk.py`
+   - `packaging/build_apk.py`
+2. Пересобрать пакет.
+3. Проверить структуру.
+4. Закоммитить и запушить.
+
+## Сборка релиза
+
+### Для OpenWrt 24.10 и старше
 
 ```powershell
 python .\packaging\build_ipk.py
 ```
 
-3. Проверить пакет.
-4. Закоммитить изменения.
-5. Создать tag и push:
+### Для OpenWrt 25.12 и новее
 
 ```powershell
-git add .
-git commit -m "Release <version>"
+python .\packaging\build_apk.py --sign-key <private-key> --pubkey-name <name>.rsa.pub --pubkey-out .\dist\<name>.rsa.pub
+```
+
+## Release на GitHub
+
+1. Создать tag:
+
+```powershell
 git tag v<version>
-git push
 git push origin v<version>
 ```
 
-6. На GitHub создать Release и приложить:
-- `.ipk`
-- `.ipk.sha256`
+2. Создать Release на GitHub.
+3. Приложить нужные артефакты:
+   - `.ipk` и `.ipk.sha256` для 24.x
+   - `.apk`, `.apk.sha256` и `.rsa.pub` для 25.x
 
-## Что не стоит делать
+## Важно
 
-- не публиковать репозиторий без проверки лицензии;
-- не коммитить в репозиторий временные файлы и локальные кэши;
-- не выкладывать `.ipk` со старой версией, если содержимое уже изменилось.
+- для `.apk` через LuCI нужен доверенный ключ в `/etc/apk/keys/`
+- unsigned `.apk` через LuCI не установится
+- не публикуйте приватный signing key в репозитории
