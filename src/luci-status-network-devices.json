@@ -1,0 +1,10 @@
+{
+  "admin/status/network_devices": {
+    "title": "\u0423\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432\u0430 \u0432 \u0441\u0435\u0442\u0438",
+    "order": 99,
+    "action": {
+      "type": "view",
+      "path": "status/network_devices"
+    }
+  }
+}

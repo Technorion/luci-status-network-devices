@@ -1,0 +1,21 @@
+{
+  "luci-status-network-devices": {
+    "description": "Grant access to network devices status view",
+    "read": {
+      "uci": [ "network_devices" ],
+      "ubus": {
+        "luci-rpc": [ "getDHCPLeases", "getHostHints" ],
+        "file": [ "exec" ],
+        "luci.blockusers": [ "get_users" ],
+        "iwinfo": [ "assoclist" ],
+        "uci": [ "*" ]
+      }
+    },
+    "write": {
+      "uci": [ "network_devices" ],
+      "ubus": {
+        "uci": [ "*" ]
+      }
+    }
+  }
+}
