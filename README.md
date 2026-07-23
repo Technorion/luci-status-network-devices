@@ -1,36 +1,46 @@
 # LuCI Status Network Devices
 
-Кастомная вкладка `Статус -> Устройства в сети` для OpenWrt/Routerich.
+Кастомная вкладка `Статус -> Устройства в сети` для OpenWrt/RouteRich.
 
 Пакет добавляет:
-- список устройств с именем, IPv4, MAC и типом подключения;
-- определение `LAN / Wi-Fi / via <mesh/downstream node>`;
-- вкладку `Узлы mesh-сети`;
-- переименование и удаление через `Постоянную аренду`;
-- быстрый маршрут устройства через существующие секции ZeroBlock;
-- историю трафика `1 час / 24 часа / 7 дней`;
-- показ offline-устройств только из static DHCP.
+- список сетевых устройств с именем, IP, MAC, регистрацией и типом подключения;
+- определение `LAN`, `Wi-Fi`, `Tailscale` и `via <repeater>`;
+- вкладку `Репитеры` с сохранением узлов, проверкой авторизации и опросом topology data;
+- управление постоянной DHCP-арендой и именем устройства;
+- быстрый доступ к правилам контроля доступа;
+- назначение маршрута устройства через существующие секции ZeroBlock;
+- приоритет трафика, если на роутере установлен `qosify`;
+- историю трафика за `1 час / 24 часа / 7 дней`;
+- переключатели показа отключённых и Tailscale-устройств;
+- отладочный лог для диагностики работы страницы.
 
-## Структура репозитория
+## Структура
 
-- `src/` — исходники вкладки
-- `packaging/build_ipk.py` — сборка `.ipk` для OpenWrt 24.10 и старше
-- `packaging/build_apk.py` — сборка `.apk` для OpenWrt 25.12 и новее
-- `APK_INSTALL.md` — короткая инструкция по установке `.apk`
+- `src/` - исходники LuCI-страницы, helper-скриптов и ACL/menu.
+- `packaging/build_ipk.py` - актуальная сборка OpenWrt IPK.
+- `packaging/export_sdk_package.py` - экспорт `src/` в SDK-layout.
+- `sdk/luci-status-network-devices/` - SDK-layout для совместимости.
+- `dist/` - готовые локальные артефакты сборки.
 
-## Зависимости на роутере
+APK-сборка для этого модуля отключена. Файл `packaging/build_apk.py` оставлен только как явная защита от случайного запуска старого пути.
 
+## Зависимости
+
+Обязательные:
 - `luci-base`
 - `rpcd`
 - `rpcd-mod-file`
 - `iwinfo`
 - `uclient-fetch`
+- `lua`
 
-## Сборка пакетов
+Опциональные:
+- `qosify` - включает управление приоритетом трафика.
+- `luci.blockusers` - даёт live speed и источник для истории трафика; без него трафик и скорость отображаются как недоступные/нулевые.
+
+## Сборка
 
 Требование: Python 3.
-
-### IPK для OpenWrt 24.10 и старше
 
 ```powershell
 python .\packaging\build_ipk.py
@@ -40,28 +50,9 @@ python .\packaging\build_ipk.py
 - `dist/luci-status-network-devices_<version>_all.ipk`
 - `dist/luci-status-network-devices_<version>_all.ipk.sha256`
 
-### APK для OpenWrt 25.12 и новее
-
-Unsigned сборка:
-
-```powershell
-python .\packaging\build_apk.py
-```
-
-Подписанная сборка:
-
-```powershell
-python .\packaging\build_apk.py --sign-key <private-key> --pubkey-name <name>.rsa.pub --pubkey-out .\dist\<name>.rsa.pub
-```
-
-Результат:
-- `dist/luci-status-network-devices-<version>.apk`
-- `dist/luci-status-network-devices-<version>.apk.sha256`
-- публичный ключ `.rsa.pub`, если указан `--pubkey-out`
+Для ревизии R31 версия должна быть `1.0.4-r31`.
 
 ## Установка
-
-### OpenWrt 24.10 и старше
 
 Через LuCI:
 1. `Система -> Программное обеспечение`
@@ -74,49 +65,24 @@ python .\packaging\build_apk.py --sign-key <private-key> --pubkey-name <name>.rs
 opkg install /tmp/luci-status-network-devices_<version>_all.ipk
 ```
 
-### OpenWrt 25.12 и новее
+## Проверка
 
-Сначала добавить публичный ключ подписи в:
+Быстрая локальная проверка перед передачей пакета:
 
-- `/etc/apk/keys/`
+```powershell
+node --check .\src\network_devices.js
+python .\packaging\build_ipk.py --version 1.0.4-r33
+```
 
-Потом установить `.apk` через LuCI или shell:
+На роутере перед установкой:
 
 ```sh
-apk add /tmp/luci-status-network-devices-<version>.apk
+opkg --noaction install /tmp/luci-status-network-devices_1.0.4-r31_all.ipk
 ```
-
-Готовая короткая инструкция лежит в:
-
-- `APK_INSTALL.md`
-
-## Проверка пакетов
-
-### IPK
-
-```powershell
-tar -tf .\dist\luci-status-network-devices_<version>_all.ipk
-```
-
-Ожидается:
-- `./debian-binary`
-- `./data.tar.gz`
-- `./control.tar.gz`
-
-### APK
-
-```powershell
-tar -tf .\dist\luci-status-network-devices-<version>.apk
-```
-
-Ожидается:
-- `.SIGN.RSA...` для подписанного пакета
-- `.PKGINFO`
-- `.post-install`
-- payload-файлы пакета
 
 ## Примечания
 
-- shell-файлы должны оставаться в LF
-- при изменении функционала повышайте версию пакета
-- для `apk` установка через LuCI требует доверенного ключа в `/etc/apk/keys/`
+- shell-файлы должны оставаться в LF;
+- `/etc/config/network_devices` не поставляется как conffile и не должен затираться установщиком;
+- обычные JS/helper-обновления не должны безусловно перезапускать `rpcd/uhttpd`;
+- секреты репитеров не должны возвращаться в probe JSON, cache или frontend.

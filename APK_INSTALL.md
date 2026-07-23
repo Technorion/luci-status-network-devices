@@ -1,39 +1,13 @@
-# Установка на OpenWrt 25.12+ (APK)
+# APK disabled
 
-Нужны два файла:
+APK packaging is not used for `luci-status-network-devices`.
 
-- `technorion@luci-status-network-devices-20260422.rsa.pub`
-- `luci-status-network-devices-1.0.2-r2.apk`
+Build and install the OpenWrt package as IPK:
 
-## Шаг 1. Добавить доверенный ключ
-
-Скопируйте файл `technorion@luci-status-network-devices-20260422.rsa.pub` на роутер в каталог:
-
-`/etc/apk/keys/`
-
-Пример через SSH/SCP:
-
-```sh
-scp technorion@luci-status-network-devices-20260422.rsa.pub root@192.168.1.1:/etc/apk/keys/
+```powershell
+python .\packaging\build_ipk.py --version 1.0.4-r31
 ```
 
-## Шаг 2. Установить пакет
-
-После этого пакет можно ставить обычным способом через LuCI:
-
-- `Система -> Программное обеспечение -> Установить пакет`
-- выбрать файл `luci-status-network-devices-1.0.2-r2.apk`
-
-Или через SSH:
-
 ```sh
-apk add /tmp/luci-status-network-devices-1.0.2-r2.apk
+opkg install /tmp/luci-status-network-devices_1.0.4-r31_all.ipk
 ```
-
-Если пакет уже загружен в `/tmp`.
-
-## Важно
-
-Если не добавить `.rsa.pub` в `/etc/apk/keys/`, установка через LuCI завершится ошибкой:
-
-`UNTRUSTED signature`

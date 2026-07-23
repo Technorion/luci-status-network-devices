@@ -1,0 +1,13 @@
+{
+  "admin/status/network_devices": {
+    "title": "Device Manager",
+    "order": 99,
+    "depends": {
+      "acl": [ "luci-status-network-devices" ]
+    },
+    "action": {
+      "type": "view",
+      "path": "status/network_devices"
+    }
+  }
+}

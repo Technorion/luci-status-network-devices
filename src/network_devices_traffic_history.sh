@@ -7,6 +7,7 @@ TMP_BASE="/tmp/lib/network-devices-history"
 BUCKET_SECONDS=60
 RETENTION_SECONDS=691200
 MIN_SAMPLE_GAP=2
+STATE_VERSION=2
 
 choose_state_dir() {
 	local dir=""
@@ -31,6 +32,45 @@ bucket_file() {
 state_file() {
 	local dir="$1"
 	printf '%s/last_sample_ts\n' "$dir"
+}
+
+raw_sample_file() {
+	local dir="$1"
+	printf '%s/last_source.tsv\n' "$dir"
+}
+
+state_version_file() {
+	local dir="$1"
+	printf '%s/schema_version\n' "$dir"
+}
+
+ensure_state_version() {
+	local dir="$1"
+	local version_path current_version stamp backup suffix
+
+	version_path="$(state_version_file "$dir")"
+	current_version="$(cat "$version_path" 2>/dev/null || true)"
+
+	if [ "$current_version" = "$STATE_VERSION" ]; then
+		mkdir -p "$dir/buckets"
+		return 0
+	fi
+
+	stamp="$(date +%Y%m%d%H%M%S 2>/dev/null || date +%s)"
+	backup="$dir/buckets.pre-delta-$stamp"
+	suffix=0
+	while [ -e "$backup" ]; do
+		suffix=$((suffix + 1))
+		backup="$dir/buckets.pre-delta-$stamp-$suffix"
+	done
+
+	if [ -d "$dir/buckets" ]; then
+		mv "$dir/buckets" "$backup" 2>/dev/null || true
+	fi
+
+	mkdir -p "$dir/buckets"
+	rm -f "$(state_file "$dir")" "$(raw_sample_file "$dir")"
+	printf '%s\n' "$STATE_VERSION" > "$version_path"
 }
 
 current_epoch() {
@@ -94,7 +134,9 @@ for _, row in ipairs(rows) do
 				mac = mac,
 				ip = is_ipv4(ip) and ip or "",
 				rx = 0,
-				tx = 0
+				tx = 0,
+				rx_speed = 0,
+				tx_speed = 0
 			}
 			acc[key] = item
 		end
@@ -105,6 +147,8 @@ for _, row in ipairs(rows) do
 
 		item.rx = item.rx + rx
 		item.tx = item.tx + tx
+		item.rx_speed = item.rx_speed + (tonumber(row.rx_speed_bytes) or 0)
+		item.tx_speed = item.tx_speed + (tonumber(row.tx_speed_bytes) or 0)
 	end
 end
 
@@ -116,17 +160,137 @@ table.sort(keys)
 
 for _, key in ipairs(keys) do
 	local item = acc[key]
-	io.write(string.format("%s\t%s\t%s\t%.0f\t%.0f\n",
+	io.write(string.format("%s\t%s\t%s\t%.0f\t%.0f\t%.0f\t%.0f\n",
 		item.key,
 		item.mac or "",
 		item.ip or "",
 		item.rx or 0,
-		item.tx or 0
+		item.tx or 0,
+		item.rx_speed or 0,
+		item.tx_speed or 0
 	))
 end
 LUA
 
 	rm -f "$json_file"
+}
+
+build_delta_tsv() {
+	local current_file="$1"
+	local previous_file="$2"
+	local delta_file="$3"
+	local elapsed="$4"
+
+	lua - "$current_file" "$previous_file" "$delta_file" "$elapsed" <<'LUA'
+local current_file = arg[1]
+local previous_file = arg[2]
+local delta_file = arg[3]
+local elapsed = tonumber(arg[4]) or 0
+
+local function split_tsv(line)
+	local fields = {}
+	for field in (line .. "\t"):gmatch("([^\t]*)\t") do
+		fields[#fields + 1] = field
+	end
+	return fields
+end
+
+local function read_tsv(path)
+	local rows = {}
+	local f = io.open(path, "r")
+	if not f then
+		return rows
+	end
+
+	for line in f:lines() do
+		local fields = split_tsv(line)
+		local key = fields[1] or ""
+		if key ~= "" then
+			rows[key] = {
+				key = key,
+				mac = fields[2] or "",
+				ip = fields[3] or "",
+				rx = tonumber(fields[4]) or 0,
+				tx = tonumber(fields[5]) or 0,
+				rx_speed = tonumber(fields[6]) or 0,
+				tx_speed = tonumber(fields[7]) or 0
+			}
+		end
+	end
+
+	f:close()
+	return rows
+end
+
+local function delta_for(current, previous, speed)
+	current = tonumber(current) or 0
+	previous = tonumber(previous)
+	speed = tonumber(speed) or 0
+
+	local raw_delta = previous and (current - previous) or nil
+	local speed_delta = 0
+
+	if elapsed > 0 and speed > 0 then
+		speed_delta = speed * elapsed
+	end
+
+	if raw_delta and raw_delta >= 0 then
+		if speed_delta > 0 then
+			if raw_delta == 0 or raw_delta < speed_delta * 0.35 or raw_delta > speed_delta * 3 then
+				return speed_delta
+			end
+		end
+		return raw_delta
+	end
+
+	if speed_delta > 0 then
+		return speed_delta
+	end
+
+	if previous then
+		return current
+	end
+
+	return 0
+end
+
+local current = read_tsv(current_file)
+local previous = read_tsv(previous_file)
+local keys = {}
+
+for key in pairs(current) do
+	keys[#keys + 1] = key
+end
+
+table.sort(keys)
+
+local out = io.open(delta_file, "w")
+if not out then
+	os.exit(1)
+end
+
+for _, key in ipairs(keys) do
+	local item = current[key]
+	local prev = previous[key]
+	local rx_delta = delta_for(item.rx, prev and prev.rx, item.rx_speed)
+	local tx_delta = delta_for(item.tx, prev and prev.tx, item.tx_speed)
+
+	rx_delta = math.floor(rx_delta or 0)
+	tx_delta = math.floor(tx_delta or 0)
+
+	if rx_delta > 0 or tx_delta > 0 then
+		out:write(string.format("%s\t%s\t%s\t%.0f\t%.0f\n",
+			item.key,
+			item.mac or "",
+			item.ip or "",
+			rx_delta,
+			tx_delta
+		))
+	end
+end
+
+out:close()
+LUA
 }
 
 merge_tsv_into_bucket() {
@@ -235,9 +399,10 @@ prune_buckets() {
 update_bucket() {
 	local dir="$1"
 	local now="$2"
-	local state_path current_file last_ts bucket_ts bucket_path
+	local state_path current_file delta_file raw_path last_ts elapsed bucket_ts bucket_path
 
 	state_path="$(state_file "$dir")"
+	raw_path="$(raw_sample_file "$dir")"
 	last_ts=0
 	if [ -f "$state_path" ]; then
 		last_ts="$(cat "$state_path" 2>/dev/null || printf '0')"
@@ -250,13 +415,30 @@ update_bucket() {
 		return 0
 	fi
 
+	elapsed=0
+	if [ "$last_ts" -gt 0 ] && [ "$now" -ge "$last_ts" ]; then
+		elapsed=$((now - last_ts))
+	fi
+
 	current_file="${dir}/.current.$$"
+	delta_file="${dir}/.delta.$$"
 	collect_current_tsv > "$current_file"
+
+	if [ ! -s "$current_file" ]; then
+		rm -f "$current_file" "$delta_file"
+		return 0
+	fi
+
+	build_delta_tsv "$current_file" "$raw_path" "$delta_file" "$elapsed"
 
 	bucket_ts=$((now - (now % BUCKET_SECONDS)))
 	bucket_path="$(bucket_file "$dir" "$bucket_ts")"
-	merge_tsv_into_bucket "$current_file" "$bucket_path"
-	rm -f "$current_file"
+	if [ -s "$delta_file" ]; then
+		merge_tsv_into_bucket "$delta_file" "$bucket_path"
+	fi
+
+	mv "$current_file" "$raw_path"
+	rm -f "$delta_file"
 	printf '%s\n' "$now" > "$state_path"
 }
 
@@ -419,6 +601,7 @@ cmd_sample() {
 	local dir now
 
 	dir="$(choose_state_dir)"
+	ensure_state_version "$dir"
 	now="$(current_epoch)"
 	update_bucket "$dir" "$now"
 	prune_buckets "$dir" "$now"
@@ -429,6 +612,7 @@ cmd_stats() {
 	local dir now
 
 	dir="$(choose_state_dir)"
+	ensure_state_version "$dir"
 	now="$(current_epoch)"
 	update_bucket "$dir" "$now"
 	prune_buckets "$dir" "$now"

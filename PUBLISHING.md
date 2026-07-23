@@ -1,61 +1,50 @@
-# Публикация на GitHub
+# Публикация
 
 ## Что публиковать
 
-В репозитории хранятся:
-- исходники вкладки;
-- сборщики `build_ipk.py` и `build_apk.py`;
-- инструкции.
+В репозитории хранятся исходники и сборочные скрипты. Готовые IPK лучше прикладывать к GitHub Releases, а не коммитить в репозиторий постоянно.
 
-Готовые пакеты лучше выкладывать как GitHub Releases, а не коммитить в репозиторий постоянно.
+## Версия
 
-## Базовый цикл
+Актуальный путь выпуска:
 
-```powershell
-git add .
-git commit -m "Update package"
-git push
-```
+1. Поднять `DEFAULT_VERSION` в `packaging/build_ipk.py`.
+2. Убедиться, что SDK-layout синхронизируется через `packaging/export_sdk_package.py`.
+3. Собрать IPK.
+4. Проверить синтаксис, metadata и payload.
+5. Проверить `opkg --noaction install` на целевом роутере.
 
-## Если меняется версия пакета
+Для R31 версия: `1.0.4-r31`.
 
-1. Поднять `DEFAULT_VERSION` в нужном сборщике:
-   - `packaging/build_ipk.py`
-   - `packaging/build_apk.py`
-2. Пересобрать пакет.
-3. Проверить структуру.
-4. Закоммитить и запушить.
-
-## Сборка релиза
-
-### Для OpenWrt 24.10 и старше
+## Сборка
 
 ```powershell
-python .\packaging\build_ipk.py
+node --check .\src\network_devices.js
+python .\packaging\build_ipk.py --version 1.0.4-r31
 ```
 
-### Для OpenWrt 25.12 и новее
+Ожидаемые артефакты:
+- `dist/luci-status-network-devices_1.0.4-r31_all.ipk`
+- `dist/luci-status-network-devices_1.0.4-r31_all.ipk.sha256`
+
+## Проверка пакета
+
+Проверить верхний контейнер:
 
 ```powershell
-python .\packaging\build_apk.py --sign-key <private-key> --pubkey-name <name>.rsa.pub --pubkey-out .\dist\<name>.rsa.pub
+tar -tf .\dist\luci-status-network-devices_1.0.4-r31_all.ipk
 ```
 
-## Release на GitHub
+Ожидается:
+- `./debian-binary`
+- `./data.tar.gz`
+- `./control.tar.gz`
 
-1. Создать tag:
-
-```powershell
-git tag v<version>
-git push origin v<version>
-```
-
-2. Создать Release на GitHub.
-3. Приложить нужные артефакты:
-   - `.ipk` и `.ipk.sha256` для 24.x
-   - `.apk`, `.apk.sha256` и `.rsa.pub` для 25.x
+В `control` должна быть версия `1.0.4-r31`, а payload должен содержать LuCI JS, helper-скрипты, ACL/menu JSON, init script и `tailscale.svg`.
 
 ## Важно
 
-- для `.apk` через LuCI нужен доверенный ключ в `/etc/apk/keys/`
-- unsigned `.apk` через LuCI не установится
-- не публикуйте приватный signing key в репозитории
+- APK-сборка для этого модуля отключена. Не публиковать APK-артефакты.
+- Не добавлять `/etc/config/network_devices` в conffiles/payload.
+- Не возвращать пароли репитеров в UI/cache/debug.
+- Не делать безусловный `rpcd/uhttpd restart` для обычного обновления JS/helper-файлов.

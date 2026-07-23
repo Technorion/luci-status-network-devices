@@ -1,0 +1,298 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ru\n"
+
+msgid " | disabled"
+msgstr " | выключена"
+
+msgid "1 hour"
+msgstr "1 час"
+
+msgid "24 hours"
+msgstr "24 часа"
+
+msgid "7 days"
+msgstr "7 дней"
+
+msgid "Auto-scroll"
+msgstr "Автопрокрутка"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Changes saved. Apply them via Save & Apply."
+msgstr "Изменения сохранены. Примените их через Save & Apply."
+
+msgid "Changes saved. Apply them via Save & Apply. ZeroBlock routing is written to config without immediate runtime restart."
+msgstr "Изменения сохранены. Примените их через Save & Apply. Маршрутизация ZeroBlock записывается в конфиг без немедленного runtime-перезапуска."
+
+msgid "Clear Device Manager debug log?"
+msgstr "Очистить отладочный лог Менеджера устройств?"
+
+msgid "Clear log"
+msgstr "Очистить лог"
+
+msgid "Close"
+msgstr "Закрыть"
+
+msgid "Connection"
+msgstr "Подключение"
+
+msgid "Current list shown."
+msgstr "Показан текущий список."
+
+msgid "Debug log"
+msgstr "Отладочный лог"
+
+msgid "Delete"
+msgstr "Удалить"
+
+msgid "Delete permanent lease and saved name for device \"%s\"?"
+msgstr "Удалить постоянную аренду и сохранённое имя для устройства \"%s\"?"
+
+msgid "Device List"
+msgstr "Список устройств"
+
+msgid "Device Manager"
+msgstr "Менеджер устройств"
+
+msgid "Device registration staged. Click \"Save\"."
+msgstr "Регистрация устройства подготовлена. Нажмите «Сохранить»."
+
+msgid "Disable"
+msgstr "Выключить"
+
+msgid "Edit"
+msgstr "Изменить"
+
+msgid "Edit device"
+msgstr "Изменить устройство"
+
+msgid "Enable"
+msgstr "Включить"
+
+msgid "Enter a valid IPv4 address."
+msgstr "Укажите корректный IPv4-адрес."
+
+msgid "Error: %s"
+msgstr "Ошибка: %s"
+
+msgid "Failed to read log: %s"
+msgstr "Не удалось прочитать лог: %s"
+
+msgid "Failed to save mesh node credentials."
+msgstr "Не удалось сохранить учётные данные узлов mesh-сети."
+
+msgid "Failed to update list."
+msgstr "Не удалось обновить список."
+
+msgid "Hide log"
+msgstr "Скрыть лог"
+
+msgid "High"
+msgstr "Высокий"
+
+msgid "Hostname change staged. Click \"Save\"."
+msgstr "Изменение имени подготовлено. Нажмите «Сохранить»."
+
+msgid "IPv4 Address"
+msgstr "IPv4-адрес"
+
+msgid "IPv4 address must not be empty."
+msgstr "IPv4-адрес не должен быть пустым."
+
+msgid "Invalid hostname. Only letters, digits, hyphens and underscores are allowed, no spaces."
+msgstr "Недопустимое имя хоста. Разрешены только латиница, цифры, дефис и подчёркивание, без пробелов."
+
+msgid "Jump to top"
+msgstr "В начало"
+
+msgid "Local changes discarded, page data is refreshing..."
+msgstr "Локальные изменения сброшены, обновляются данные страницы..."
+
+msgid "Local changes discarded."
+msgstr "Локальные изменения сброшены."
+
+msgid "Log hidden."
+msgstr "Лог скрыт."
+
+msgid "Log is empty."
+msgstr "Лог пуст."
+
+msgid "Log unavailable."
+msgstr "Лог недоступен."
+
+msgid "Login"
+msgstr "Логин"
+
+msgid "MAC Address"
+msgstr "MAC-адрес"
+
+msgid "Mesh Nodes"
+msgstr "Узлы mesh-сети"
+
+msgid "Mesh node credentials saved."
+msgstr "Учётные данные узлов mesh-сети сохранены."
+
+msgid "Name"
+msgstr "Имя"
+
+msgid "Name must not be empty."
+msgstr "Имя не должно быть пустым."
+
+msgid "New hostname"
+msgstr "Новое имя хоста"
+
+msgid "No active mesh nodes found"
+msgstr "Активных узлов mesh-сети не найдено"
+
+msgid "No data"
+msgstr "Нет данных"
+
+msgid "No local changes to reset."
+msgstr "Локальных изменений для сброса нет."
+
+msgid "No new changes to save."
+msgstr "Новых изменений для сохранения нет."
+
+msgid "No routing sections available."
+msgstr "Доступные секции маршрутизации не найдены."
+
+msgid "Node"
+msgstr "Узел"
+
+msgid "OK | clients: %s"
+msgstr "OK | клиентов: %s"
+
+msgid "Offline"
+msgstr "Отключено"
+
+msgid "Only letters, digits, hyphens and underscores are allowed, no spaces. Name must start and end with a letter or digit."
+msgstr "Допустимы только латиница, цифры, дефис и подчёркивание, без пробелов. Имя должно начинаться и заканчиваться буквой или цифрой."
+
+msgid "Password"
+msgstr "Пароль"
+
+msgid "Path: %s | showing last %s lines"
+msgstr "Путь: %s | показаны последние %s строк"
+
+msgid "Permanent lease deletion staged. Click \"Save\"."
+msgstr "Удаление постоянной аренды подготовлено. Нажмите «Сохранить»."
+
+msgid "Poll"
+msgstr "Опрос"
+
+msgid "Proxy"
+msgstr "Proxy"
+
+msgid "Refresh device list"
+msgstr "Обновить список устройств"
+
+msgid "Refresh log"
+msgstr "Обновить лог"
+
+msgid "Register"
+msgstr "Зарегистрировать"
+
+msgid "Register device"
+msgstr "Зарегистрировать устройство"
+
+msgid "Registered"
+msgstr "Зарегистрирован"
+
+msgid "Registration change staged. Click \"Save\"."
+msgstr "Изменение регистрации подготовлено. Нажмите «Сохранить»."
+
+msgid "Reserved: %s"
+msgstr "Резерв: %s"
+
+msgid "Route"
+msgstr "Маршрут"
+
+msgid "Route: %s"
+msgstr "Маршрут: %s"
+
+msgid "Routing"
+msgstr "Маршрутизация"
+
+msgid "Routing change staged. Click \"Save\". ZeroBlock runtime is not restarted from this page."
+msgstr "Изменение маршрутизации подготовлено. Нажмите «Сохранить». Runtime ZeroBlock с этой страницы не перезапускается."
+
+msgid "Save"
+msgstr "Сохранить"
+
+msgid "Save log"
+msgstr "Сохранить лог"
+
+msgid "Save node credentials"
+msgstr "Сохранить учётные данные узлов"
+
+msgid "Saving mesh node credentials..."
+msgstr "Сохраняются учётные данные узлов mesh-сети..."
+
+msgid "Saving staged changes..."
+msgstr "Сохраняются подготовленные изменения..."
+
+msgid "Show log"
+msgstr "Показать лог"
+
+msgid "Show offline"
+msgstr "Показать отключенные"
+
+msgid "Shows all discovered devices in LAN and Wi-Fi, as well as connected mesh nodes."
+msgstr "Показывает все найденные устройства в LAN и Wi-Fi, а также подключённые узлы mesh-сети."
+
+msgid "Shows recent Device Manager events for diagnosing installation and feature behavior."
+msgstr "Показывает последние события Менеджера устройств для диагностики установки и работы функций."
+
+msgid "Speed RX %s / TX %s"
+msgstr "Скорость RX %s / TX %s"
+
+msgid "Standard"
+msgstr "Стандарт"
+
+msgid "The device will be registered in a permanent lease. It will be applied after Save / Save & Apply."
+msgstr "Устройство будет зарегистрировано в постоянной аренде. Применение произойдёт после Save / Save & Apply."
+
+msgid "This IPv4 is already reserved for device %s."
+msgstr "Этот IPv4 уже закреплён за устройством %s."
+
+msgid "This only changes the existing Fully Routed IPs field in ZeroBlock sections for IP %s."
+msgstr "Здесь меняется только существующее поле Fully Routed IPs в секциях ZeroBlock для IP %s."
+
+msgid "Traffic Priority"
+msgstr "Приоритет трафика"
+
+msgid "Traffic RX %s / TX %s"
+msgstr "Трафик RX %s / TX %s"
+
+msgid "Traffic priority change staged. Click \"Save\"."
+msgstr "Изменение приоритета трафика подготовлено. Нажмите «Сохранить»."
+
+msgid "Type: %s"
+msgstr "Тип: %s"
+
+msgid "Unknown action for device record."
+msgstr "Неизвестное действие для записи устройства."
+
+msgid "Unnamed"
+msgstr "Без имени"
+
+msgid "Unregistered"
+msgstr "Незарегистрирован"
+
+msgid "Update the name and reserved IPv4. It will be applied after Save / Save & Apply."
+msgstr "Измените имя и закреплённый IPv4. Применение произойдёт после Save / Save & Apply."
+
+msgid "VPN"
+msgstr "VPN"
+
+msgid "Very high"
+msgstr "Очень высокий"
+
+msgid "device"
+msgstr "устройство"
+
+msgid "metrics unavailable"
+msgstr "метрики недоступны"

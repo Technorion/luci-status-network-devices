@@ -1,0 +1,51 @@
+{
+  "luci-status-network-devices": {
+    "description": "Grant access to network devices status view",
+    "read": {
+      "file": {
+        "/bin/sh": [ "exec" ],
+        "/bin/sh *": [ "exec" ],
+        "/usr/libexec/network-devices/debug_log.sh": [ "exec" ],
+        "/usr/libexec/network-devices/debug_log.sh *": [ "exec" ],
+        "/usr/libexec/network-devices/mesh_nodes.sh": [ "exec" ],
+        "/usr/libexec/network-devices/mesh_nodes.sh *": [ "exec" ],
+        "/usr/libexec/network-devices/route_device.sh": [ "exec" ],
+        "/usr/libexec/network-devices/route_device.sh *": [ "exec" ],
+        "/usr/libexec/network-devices/priority_device.sh": [ "exec" ],
+        "/usr/libexec/network-devices/priority_device.sh *": [ "exec" ],
+        "/usr/libexec/network-devices/traffic_history.sh": [ "exec" ],
+        "/usr/libexec/network-devices/traffic_history.sh *": [ "exec" ],
+        "/usr/libexec/network-devices/access_control.sh": [ "exec" ],
+        "/usr/libexec/network-devices/access_control.sh *": [ "exec" ],
+        "/usr/libexec/network-devices/asic_discovery.sh": [ "exec" ],
+        "/usr/libexec/network-devices/asic_discovery.sh *": [ "exec" ]
+      },
+      "uci": [ "network_devices", "dhcp", "zeroblock", "firewall", "access_control" ],
+      "ubus": {
+        "luci-rpc": [ "getDHCPLeases", "getHostHints" ],
+        "file": [ "exec" ],
+        "luci.blockusers": [ "get_users" ],
+        "iwinfo": [ "assoclist" ],
+        "uci": [ "*" ]
+      }
+    },
+    "write": {
+      "file": {
+        "/usr/libexec/network-devices/debug_log.sh": [ "exec" ],
+        "/usr/libexec/network-devices/debug_log.sh *": [ "exec" ],
+        "/usr/libexec/network-devices/mesh_nodes.sh": [ "exec" ],
+        "/usr/libexec/network-devices/mesh_nodes.sh *": [ "exec" ],
+        "/usr/libexec/network-devices/rename_host.sh": [ "exec" ],
+        "/usr/libexec/network-devices/rename_host.sh *": [ "exec" ],
+        "/usr/libexec/network-devices/route_device.sh": [ "exec" ],
+        "/usr/libexec/network-devices/route_device.sh *": [ "exec" ],
+        "/usr/libexec/network-devices/access_control.sh": [ "exec" ],
+        "/usr/libexec/network-devices/access_control.sh *": [ "exec" ]
+      },
+      "uci": [ "network_devices", "dhcp", "zeroblock", "firewall", "access_control" ],
+      "ubus": {
+        "uci": [ "*" ]
+      }
+    }
+  }
+}
