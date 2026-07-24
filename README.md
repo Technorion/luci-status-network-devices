@@ -50,7 +50,7 @@ python .\packaging\build_ipk.py
 - `dist/luci-status-network-devices_<version>_all.ipk`
 - `dist/luci-status-network-devices_<version>_all.ipk.sha256`
 
-Для ревизии R31 версия должна быть `1.0.4-r31`.
+Для текущей ревизии R34 версия должна быть `1.0.4-r34`.
 
 ## Установка
 
@@ -71,13 +71,13 @@ opkg install /tmp/luci-status-network-devices_<version>_all.ipk
 
 ```powershell
 node --check .\src\network_devices.js
-python .\packaging\build_ipk.py --version 1.0.4-r33
+python .\packaging\build_ipk.py --version 1.0.4-r34
 ```
 
 На роутере перед установкой:
 
 ```sh
-opkg --noaction install /tmp/luci-status-network-devices_1.0.4-r31_all.ipk
+opkg --noaction install /tmp/luci-status-network-devices_1.0.4-r34_all.ipk
 ```
 
 ## Примечания
