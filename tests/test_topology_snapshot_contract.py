@@ -40,6 +40,26 @@ def main() -> int:
         "status helper must generate and atomically cache topology snapshots",
     )
     require(
+        'TOPOLOGY_SNAPSHOT_WAIT_TIMEOUT="${NETWORK_DEVICES_TOPOLOGY_SNAPSHOT_WAIT_TIMEOUT:-15}"'
+        in status,
+        "concurrent cold requests must have a bounded snapshot wait",
+    )
+    require(
+        'while [ -d "$TOPOLOGY_SNAPSHOT_LOCK" ]; do' in status
+        and status.count("topology_snapshot_generate") == 2,
+        "cold snapshot waiters must reuse one producer instead of generating in parallel",
+    )
+    require(
+        'sleep 1\n\t\t\tstarted_at="$(cat "$lock/started_at" 2>/dev/null || true)"' in status,
+        "a new lock without metadata must receive a grace period before stale cleanup",
+    )
+    require(
+        "luci_lock_cleanup_stale()" in status
+        and "luci_lock_acquire()" in status
+        and status.count('luci_lock_acquire "$TOPOLOGY_SNAPSHOT_LOCK"') == 2,
+        "snapshot locking must serialize stale cleanup and new ownership",
+    )
+    require(
         status.index("nd_context_prepare_snapshot")
         < status.index('neighbors="$(nd_neighbor_lines)"'),
         "the shared network context must be prepared before snapshot collection",

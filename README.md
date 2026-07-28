@@ -43,7 +43,11 @@ APK-сборка для этого модуля отключена. Файл `pa
 
 ## Сборка
 
-Требование: Python 3.
+Требования: Python 3 и зафиксированные build-зависимости.
+
+```powershell
+python -m pip install --target .\tmp\pydeps -r .\requirements-build.txt
+```
 
 ```powershell
 python .\packaging\build_ipk.py
@@ -53,7 +57,7 @@ python .\packaging\build_ipk.py
 - `dist/luci-status-network-devices_<version>_all.ipk`
 - `dist/luci-status-network-devices_<version>_all.ipk.sha256`
 
-Текущая ревизия берётся только из `release/revision.json`. Для текущего набора файлов это R50 (`1.0.4-r50`); перед сборкой Python-сборщик проверяет, что этому номеру соответствует зарегистрированный отпечаток.
+Текущая ревизия берётся только из `release/revision.json`. Для текущего набора файлов это R54 (`1.0.4-r54`); перед сборкой Python-сборщик проверяет, что этому номеру соответствует зарегистрированный отпечаток.
 
 При изменении устанавливаемых файлов:
 
@@ -63,6 +67,18 @@ python .\packaging\build_ipk.py
 4. только после этого собирать IPK.
 
 Повторное использование существующей ревизии для другого набора файлов и присвоение одного набора двум ревизиям блокируются.
+
+Полная локальная проверка:
+
+```powershell
+python .\tests\run_all.py
+```
+
+На OpenWrt реальное время холодного и тёплого снимка, объединение параллельных запросов и очистка временных файлов проверяются отдельно:
+
+```sh
+sh /tmp/test_topology_runtime_openwrt.sh
+```
 
 ## Установка
 

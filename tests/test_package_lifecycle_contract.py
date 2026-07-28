@@ -268,6 +268,15 @@ def run_full_removal_scenario(postrm: str) -> None:
         require("network-devices/traffic_history.sh" not in cron, "traffic cron entry remained")
         require("/usr/bin/unrelated-job" in cron, "unrelated cron entry was removed")
 
+        subprocess.run(
+            ["sh", "-s", "--", "remove"],
+            input=sandbox_script(postrm, root),
+            text=True,
+            check=True,
+        )
+        require(unrelated.read_text(encoding="utf-8") == "keep\n", "repeated removal damaged unrelated state")
+        require(unrelated_tmp.read_text(encoding="utf-8") == "keep\n", "repeated removal damaged unrelated temp data")
+
 
 def run_upgrade_removal_guard_scenario(prerm: str, postrm: str) -> None:
     for name, script in (("prerm", prerm), ("postrm", postrm)):

@@ -38,6 +38,11 @@ def sdk_script(makefile: str, name: str) -> bytes:
 
 
 def main() -> None:
+    build_requirements = (ROOT / "requirements-build.txt").read_text(encoding="ascii").splitlines()
+    require(
+        build_requirements == ["po2lmo==1.0.0"],
+        "po2lmo must remain an explicitly pinned build dependency",
+    )
     manifest = verify_release()
     registry = json.loads(REGISTRY_FILE.read_text(encoding="utf-8"))
     version = str(manifest["version"])

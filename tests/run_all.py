@@ -22,6 +22,7 @@ PYTHON_TESTS = (
     "test_release_identity.py",
     "test_security_contract.py",
     "test_topology_snapshot_contract.py",
+    "test_topology_runtime_budget.py",
     "test_traffic_history_contract.py",
 )
 NODE_TESTS = (
@@ -46,6 +47,11 @@ def main() -> int:
         "--openwrt-traffic",
         action="store_true",
         help="run the traffic scenario when sh, lua and luci.jsonc are available on this host",
+    )
+    parser.add_argument(
+        "--openwrt-runtime",
+        action="store_true",
+        help="run the real topology timing and concurrency scenario on an OpenWrt host",
     )
     args = parser.parse_args()
 
@@ -73,6 +79,21 @@ def main() -> int:
         )
     else:
         print("\nOpenWrt traffic scenario: not run locally (run its shell test on a router)")
+
+    if args.openwrt_runtime:
+        shell = shutil.which("sh")
+        if not shell:
+            raise SystemExit("--openwrt-runtime requires sh")
+        run(
+            [
+                shell,
+                str(TESTS / "test_topology_runtime_openwrt.sh"),
+                str(ROOT / "src" / "network_devices_status.sh"),
+            ],
+            "test_topology_runtime_openwrt.sh",
+        )
+    else:
+        print("OpenWrt topology timing scenario: not run locally (run its shell test on a router)")
 
     print("\nDevice Manager verification suite: PASS")
     return 0

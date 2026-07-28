@@ -22,6 +22,7 @@ TOPOLOGY_SNAPSHOT_TIMESTAMP="$DISCOVERY_CACHE_DIR/topology_snapshot.generated_at
 TOPOLOGY_SNAPSHOT_LOCK="$DISCOVERY_CACHE_DIR/topology_snapshot.lock"
 TOPOLOGY_SNAPSHOT_TTL="${NETWORK_DEVICES_TOPOLOGY_SNAPSHOT_TTL:-5}"
 TOPOLOGY_SNAPSHOT_LOCK_TIMEOUT="${NETWORK_DEVICES_TOPOLOGY_SNAPSHOT_LOCK_TIMEOUT:-30}"
+TOPOLOGY_SNAPSHOT_WAIT_TIMEOUT="${NETWORK_DEVICES_TOPOLOGY_SNAPSHOT_WAIT_TIMEOUT:-15}"
 
 . "$CONTEXT_HELPER"
 set +u
@@ -60,11 +61,49 @@ luci_lock_is_stale() {
 
 	timeout="$(luci_cache_number "${2:-}" 90)"
 	[ -d "$lock" ] || return 1
-	started_at="$(cat "$lock/started_at" 2>/dev/null || printf '0')"
+	started_at="$(cat "$lock/started_at" 2>/dev/null || true)"
+	case "$started_at" in
+		''|*[!0-9]*)
+			sleep 1
+			started_at="$(cat "$lock/started_at" 2>/dev/null || true)"
+			case "$started_at" in
+				''|*[!0-9]*) return 0 ;;
+			esac
+			;;
+	esac
 	started_at="$(luci_cache_number "$started_at" 0)"
 	now="$(date +%s)"
 	age=$((now - started_at))
 	[ "$age" -lt 0 ] || [ "$age" -ge "$timeout" ]
+}
+
+luci_lock_cleanup_stale() (
+	local lock="${1:-}"
+	local timeout="${2:-90}"
+	local cleanup_lock="${lock}.cleanup"
+
+	[ -n "$lock" ] || return 1
+	[ -d "$lock" ] || return 0
+	mkdir "$cleanup_lock" 2>/dev/null || return 0
+	trap 'rm -rf "$cleanup_lock"' EXIT HUP INT TERM
+
+	if [ -d "$lock" ] && luci_lock_is_stale "$lock" "$timeout"; then
+		rm -rf "$lock"
+	fi
+)
+
+luci_lock_acquire() {
+	local lock="${1:-}"
+
+	[ -n "$lock" ] || return 1
+	[ ! -d "${lock}.cleanup" ] || return 1
+	mkdir "$lock" 2>/dev/null || return 1
+	if [ -d "${lock}.cleanup" ]; then
+		rmdir "$lock" 2>/dev/null || true
+		return 1
+	fi
+	printf '%s\n' "$$" > "$lock/owner"
+	printf '%s\n' "$(date +%s)" > "$lock/started_at"
 }
 
 luci_candidates() {
@@ -141,14 +180,10 @@ start_luci_candidates_refresh() {
 	chmod 700 "$DISCOVERY_CACHE_DIR"
 	luci_cache_is_fresh "$LUCI_CANDIDATES_CACHE" "$LUCI_CANDIDATES_TIMESTAMP" "$LUCI_CANDIDATES_TTL" && return 0
 
-	if [ -d "$LUCI_CANDIDATES_LOCK" ] && luci_lock_is_stale "$LUCI_CANDIDATES_LOCK" "$LUCI_CANDIDATES_LOCK_TIMEOUT"; then
-		rm -rf "$LUCI_CANDIDATES_LOCK"
-	fi
+	luci_lock_cleanup_stale "$LUCI_CANDIDATES_LOCK" "$LUCI_CANDIDATES_LOCK_TIMEOUT"
 
-	mkdir "$LUCI_CANDIDATES_LOCK" 2>/dev/null || return 0
+	luci_lock_acquire "$LUCI_CANDIDATES_LOCK" || return 0
 	owner="$$"
-	printf '%s\n' "$owner" > "$LUCI_CANDIDATES_LOCK/owner"
-	printf '%s\n' "$(date +%s)" > "$LUCI_CANDIDATES_LOCK/started_at"
 	if ! start-stop-daemon -S -b -x "$0" -- luci-candidates-refresh "$owner"; then
 		rm -rf "$LUCI_CANDIDATES_LOCK"
 		return 1
@@ -213,6 +248,8 @@ topology_snapshot_refresh() (
 )
 
 cached_topology_snapshot() {
+	local now deadline wait_timeout
+
 	mkdir -p "$DISCOVERY_CACHE_DIR"
 	chmod 700 "$DISCOVERY_CACHE_DIR"
 
@@ -221,14 +258,9 @@ cached_topology_snapshot() {
 		return 0
 	fi
 
-	if [ -d "$TOPOLOGY_SNAPSHOT_LOCK" ] &&
-		luci_lock_is_stale "$TOPOLOGY_SNAPSHOT_LOCK" "$TOPOLOGY_SNAPSHOT_LOCK_TIMEOUT"; then
-		rm -rf "$TOPOLOGY_SNAPSHOT_LOCK"
-	fi
+	luci_lock_cleanup_stale "$TOPOLOGY_SNAPSHOT_LOCK" "$TOPOLOGY_SNAPSHOT_LOCK_TIMEOUT"
 
-	if mkdir "$TOPOLOGY_SNAPSHOT_LOCK" 2>/dev/null; then
-		printf '%s\n' "$$" > "$TOPOLOGY_SNAPSHOT_LOCK/owner"
-		printf '%s\n' "$(date +%s)" > "$TOPOLOGY_SNAPSHOT_LOCK/started_at"
+	if luci_lock_acquire "$TOPOLOGY_SNAPSHOT_LOCK"; then
 		topology_snapshot_refresh
 		return
 	fi
@@ -238,7 +270,33 @@ cached_topology_snapshot() {
 		return 0
 	fi
 
-	topology_snapshot_generate
+	wait_timeout="$(luci_cache_number "$TOPOLOGY_SNAPSHOT_WAIT_TIMEOUT" 15)"
+	[ "$wait_timeout" -ge 1 ] || wait_timeout=1
+	[ "$wait_timeout" -le 60 ] || wait_timeout=60
+	now="$(date +%s)"
+	deadline=$((now + wait_timeout))
+
+	while [ -d "$TOPOLOGY_SNAPSHOT_LOCK" ]; do
+		if [ -s "$TOPOLOGY_SNAPSHOT_CACHE" ]; then
+			cat "$TOPOLOGY_SNAPSHOT_CACHE"
+			return 0
+		fi
+		now="$(date +%s)"
+		[ "$now" -lt "$deadline" ] || return 1
+		sleep 1
+	done
+
+	if [ -s "$TOPOLOGY_SNAPSHOT_CACHE" ]; then
+		cat "$TOPOLOGY_SNAPSHOT_CACHE"
+		return 0
+	fi
+
+	if luci_lock_acquire "$TOPOLOGY_SNAPSHOT_LOCK"; then
+		topology_snapshot_refresh
+		return
+	fi
+
+	return 1
 }
 
 main() {

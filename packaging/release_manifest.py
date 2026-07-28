@@ -84,7 +84,10 @@ def load_po2lmo():
             sys.path.insert(0, str(local_pydeps))
     spec = importlib.util.find_spec("po2lmo")
     if spec is None:
-        raise SystemExit("Missing Python dependency 'po2lmo'. Install it with: python -m pip install po2lmo")
+        raise SystemExit(
+            "Missing Python build dependency. Install it with: "
+            "python -m pip install --target tmp/pydeps -r requirements-build.txt"
+        )
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
     spec.loader.exec_module(module)

@@ -11,7 +11,7 @@ f57de4df21f3a7686f8aea1b365e608fe16792da63b22bfee1ecf596a5e7758c  /usr/libexec/n
 b336cd67bf318ce8e7bcf9d8e684f7038298c6ba46f5d56ec173500f2f18f7bc  /usr/libexec/network-devices/release.sh
 f8b5fdbce3116711ec4264849a0a8260ecd833ace936663c3af7d98d347d3c49  /usr/libexec/network-devices/rename_host.sh
 ac8ca28aab205701bd1badb075d21918472d7892c1fcc558e1f61eaed3b1c30c  /usr/libexec/network-devices/route_device.sh
-945131e614f5546f35318ea3f5e6455658faac718ce4c05b0585ab274019a8e4  /usr/libexec/network-devices/status.sh
+1f486a8ac6f05c772d48d61c0e6b78ccea6391764fb68c8c329fd84068ae869a  /usr/libexec/network-devices/status.sh
 9dc1e2ec1a167ce5c1d1df3fecf3fbd0f82db40d992dcc7675e1a0f335c134e8  /usr/libexec/network-devices/traffic_history.sh
 2ce941abd474623327330de0f651cb5410384f4ad4fcebcdbb1dfdc44357eefa  /usr/share/luci/menu.d/luci-status-network-devices.json
 69bc13226eaf27635cf6429c0a9afe550ed638bde242c92237d168e1eb344c08  /usr/share/rpcd/acl.d/luci-status-network-devices.json

@@ -1,5 +1,5 @@
 {
-  "content_id": "a38c61828700ae8c9370ddbc787a3dde706811ff663386f0da84c8024293d08e",
+  "content_id": "5a7e7d3f82111d39b6d2fbd4340f8b3ac571c8a8b49ed389138b6779b32677d1",
   "control": {
     "postinst": {
       "mode": "0755",
@@ -74,7 +74,7 @@
     },
     "/usr/libexec/network-devices/status.sh": {
       "mode": "0755",
-      "sha256": "945131e614f5546f35318ea3f5e6455658faac718ce4c05b0585ab274019a8e4"
+      "sha256": "1f486a8ac6f05c772d48d61c0e6b78ccea6391764fb68c8c329fd84068ae869a"
     },
     "/usr/libexec/network-devices/traffic_history.sh": {
       "mode": "0755",
@@ -97,8 +97,8 @@
       "sha256": "29c423f4c3033a71a771a36c9065fd9aff9075ed254e77d1ef24c72b92a840f8"
     }
   },
-  "files_list_sha256": "0233a0a726c049a6e7a0ee5d681cfb14701f63a0c0835607390157a75cb4b943",
+  "files_list_sha256": "92e522519596815fd0bfc10324fc3c025b7962d898ebda6dc40a883aacaf22a5",
   "package": "luci-status-network-devices",
   "schema": 1,
-  "version": "1.0.4-r50"
+  "version": "1.0.4-r54"
 }

@@ -106,7 +106,7 @@ json_dump() {
         legacy = scans / "network-devices-asic.legacy"
         legacy.mkdir()
 
-        for index in range(3):
+        for index in range(25):
             result = run_refresh(shell, environment, cache, scans, f"success-{index}")
             assert result.returncode == 0, result.stderr
             assert not list(scans.glob("network-devices-asic.*"))
@@ -114,6 +114,7 @@ json_dump() {
             assert (cache / "discovery.json").is_file()
             assert_private(cache, 0o700)
             assert_private(cache / "discovery.json", 0o600)
+        assert not any(scans.iterdir()), "successful polling grew the ASIC scan directory"
 
         (cache / "discovery.json").unlink()
         (cache / "discovery.generated_at").unlink()
@@ -124,6 +125,7 @@ json_dump() {
         assert not list(scans.glob("network-devices-asic.*"))
         assert not (cache / "discovery.lock").exists()
         assert not list(cache.glob(".discovery*.tmp"))
+        assert not any(scans.iterdir()), "failed polling grew the ASIC scan directory"
 
     print("ASIC discovery lifecycle scenarios: PASS")
     return 0

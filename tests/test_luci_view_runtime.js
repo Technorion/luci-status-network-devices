@@ -14,6 +14,7 @@ function createHarness() {
 	const state = {
 		execCalls: [],
 		failStatusAction: '',
+		topologyGate: null,
 		pollCallbacks: []
 	};
 	const rpc = {
@@ -44,8 +45,8 @@ function createHarness() {
 					return Promise.resolve({ stdout: '{"ok":true,"available":false,"rules":[]}' });
 				if (action === 'asic-scan')
 					return Promise.resolve({ stdout: '{"ok":true,"devices":[]}' });
-				if (action === 'topology-snapshot')
-					return Promise.resolve({ stdout: JSON.stringify({
+				if (action === 'topology-snapshot') {
+					const result = { stdout: JSON.stringify({
 						ok: true,
 						schema: 1,
 						neighbors: '',
@@ -55,7 +56,12 @@ function createHarness() {
 						dhcp_config: '',
 						device_config: '',
 						local_addresses: ''
-					}) });
+					}) };
+
+					return state.topologyGate
+						? state.topologyGate.then(function() { return result; })
+						: Promise.resolve(result);
+				}
 				if (action === 'traffic-stats' || action === 'tailscale')
 					return Promise.resolve({ stdout: '{}' });
 
@@ -203,6 +209,15 @@ async function main() {
 	assert.strictEqual(appliedSnapshots, 1, 'a repeated incomplete snapshot must still be rejected');
 	assert.strictEqual(events.length, 1, 'a repeated identical failure must not flood the log');
 
+	for (let index = 0; index < 12; index++) {
+		page.nextTopologyPollAt = 0;
+		await topologyPoll.callback();
+	}
+	assert.strictEqual(appliedSnapshots, 1, 'a failure storm must never replace the last complete state');
+	assert.strictEqual(events.length, 1, 'a failure storm must produce one active warning');
+	assert(page.topologyPollFailureCount >= 14, 'every attempted failed cycle must remain accounted for');
+	assert(page.nextTopologyPollAt - Date.now() <= 61000, 'failure backoff must stay bounded at one minute');
+
 	state.failStatusAction = '';
 	page.nextTopologyPollAt = 0;
 	await topologyPoll.callback();
@@ -215,6 +230,26 @@ async function main() {
 		category: 'topology',
 		message: 'topology poll recovered'
 	});
+
+	let releaseTopology;
+	const callsBeforeConcurrency = statusActions(state.execCalls).filter(function(action) {
+		return action === 'topology-snapshot';
+	}).length;
+	state.topologyGate = new Promise(function(resolve) {
+		releaseTopology = resolve;
+	});
+	const firstConcurrentPoll = topologyPoll.callback();
+	const secondConcurrentPoll = topologyPoll.callback();
+	await new Promise(function(resolve) { setImmediate(resolve); });
+	const callsDuringConcurrency = statusActions(state.execCalls).filter(function(action) {
+		return action === 'topology-snapshot';
+	}).length;
+	assert.strictEqual(callsDuringConcurrency - callsBeforeConcurrency, 1,
+		'parallel callbacks must share one in-flight topology cycle');
+	releaseTopology();
+	await Promise.all([ firstConcurrentPoll, secondConcurrentPoll ]);
+	state.topologyGate = null;
+	assert.strictEqual(appliedSnapshots, 3, 'one concurrent topology cycle must apply one snapshot');
 
 	console.log('LuCI view runtime scenarios: PASS');
 }
