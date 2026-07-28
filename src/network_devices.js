@@ -36,22 +36,25 @@ var MESH_HELPER_PATH = '/usr/libexec/network-devices/mesh_nodes.sh';
 var RENAME_HELPER_PATH = '/usr/libexec/network-devices/rename_host.sh';
 var ROUTE_HELPER_PATH = '/usr/libexec/network-devices/route_device.sh';
 var PRIORITY_HELPER_PATH = '/usr/libexec/network-devices/priority_device.sh';
-var TRAFFIC_HISTORY_HELPER_PATH = '/usr/libexec/network-devices/traffic_history.sh';
 var ACCESS_CONTROL_HELPER_PATH = '/usr/libexec/network-devices/access_control.sh';
 var DEBUG_LOG_HELPER_PATH = '/usr/libexec/network-devices/debug_log.sh';
-var ASIC_DISCOVERY_HELPER_PATH = '/usr/libexec/network-devices/asic_discovery.sh';
+var STATUS_HELPER_PATH = '/usr/libexec/network-devices/status.sh';
+var CREDENTIALS_HELPER_PATH = '/usr/libexec/network-devices/credentials.sh';
 var PACKAGE_NAME = 'luci-status-network-devices';
 var ACTIVE_TAB_STORAGE_KEY = 'luci-status-network-devices.active-tab';
+var BACKGROUND_POLL_OWNER_KEY = 'luci-status-network-devices.poll-owner';
 var INITIAL_LOAD_STATUS_ID = 'network-devices-initial-load-status';
 var INITIAL_LOAD_STATUS_TEXT = '\u041e\u043f\u0440\u043e\u0441 \u0443\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432...';
 var DEVICE_LIST_READY_TEXT = '\u0421\u043f\u0438\u0441\u043e\u043a \u0443\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432 \u0437\u0430\u0433\u0440\u0443\u0436\u0435\u043d.';
 var REPEATER_TOPOLOGY_LOADING_TEXT = '\u0421\u043f\u0438\u0441\u043e\u043a \u0437\u0430\u0433\u0440\u0443\u0436\u0435\u043d, \u0443\u0442\u043e\u0447\u043d\u044f\u0435\u0442\u0441\u044f \u0442\u043e\u043f\u043e\u043b\u043e\u0433\u0438\u044f \u0440\u0435\u043f\u0438\u0442\u0435\u0440\u043e\u0432...';
 var REPEATER_TOPOLOGY_READY_TEXT = '\u0422\u043e\u043f\u043e\u043b\u043e\u0433\u0438\u044f \u0440\u0435\u043f\u0438\u0442\u0435\u0440\u043e\u0432 \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0430.';
-var NETWORK_DEVICES_UCI_SAFE_CMD = "uci -q show network_devices 2>/dev/null | awk 'index($0,\"network_devices.\")==1 && index($0,\".password=\")>0 { prefix=$0; sub(/[.]password=.*/, \".password_set=1\", prefix); value=$0; sub(/^[^=]*=/, \"\", value); q=sprintf(\"%c\",39); if (substr(value,1,1)==q && substr(value,length(value),1)==q) value=substr(value,2,length(value)-2); print prefix; prefix_len=$0; sub(/[.]password=.*/, \".password_len=\" length(value), prefix_len); print prefix_len; next } { print }' || true";
 var DEBUG_LOG_LINES = 800;
 var LIVE_SPEED_POLL_INTERVAL = 2;
 var HISTORY_POLL_INTERVAL = 5;
 var TOPOLOGY_POLL_INTERVAL = 10;
+var TOPOLOGY_POLL_MAX_BACKOFF = 60;
+var TAILSCALE_POLL_INTERVAL = 15;
+var BACKGROUND_POLL_LEASE_MS = 8000;
 var ACCESS_WEEKDAY_CHOICES = [
 	{ key: 'Mon', label: 'Пн' },
 	{ key: 'Tue', label: 'Вт' },
@@ -149,6 +152,35 @@ function parseJsonSafe(text) {
 	catch (e) {
 		return null;
 	}
+}
+
+function shouldRefreshTailscaleStatus(showTailscale, fetchedAt, now, intervalSeconds) {
+	var intervalMs = Math.max(1, +intervalSeconds || 1) * 1000;
+
+	return !!showTailscale && (!(+fetchedAt > 0) || (+now - +fetchedAt) >= intervalMs);
+}
+
+function makeBackgroundPollOwnerId() {
+	return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+}
+
+function makeBackgroundPollingLease(ownerId, now, leaseMs) {
+	return {
+		owner_id: String(ownerId || ''),
+		expires_at: +now + Math.max(1000, +leaseMs || 1000)
+	};
+}
+
+function backgroundPollingLeaseCanBeClaimed(rawLease, ownerId, now) {
+	var lease = typeof rawLease === 'string' ? parseJsonSafe(rawLease) : rawLease;
+
+	if (!lease || !lease.owner_id || !(+lease.expires_at > 0))
+		return true;
+
+	if (String(lease.owner_id) === String(ownerId || ''))
+		return true;
+
+	return +lease.expires_at <= +now;
 }
 
 function parseRouteSectionsData(value) {
@@ -255,7 +287,125 @@ function parseAccessControlData(value) {
 }
 
 function callAsicDiscoveryScan() {
-	return callExec('/bin/sh', [ '-c', ASIC_DISCOVERY_HELPER_PATH + ' scan 2>/dev/null || true' ]);
+	return callExec(STATUS_HELPER_PATH, [ 'asic-scan' ]);
+}
+
+function callStatus(action, params) {
+	return callExec(STATUS_HELPER_PATH, [ String(action || '') ].concat(params || []));
+}
+
+function callTopologySnapshot() {
+	return callStatus('topology-snapshot').then(function(result) {
+		var parsed = parseJsonSafe(execStdout(result));
+		var fields = [
+			'neighbors',
+			'bridge_fdb',
+			'bridge_show',
+			'wifi_assoc_all',
+			'dhcp_config',
+			'device_config',
+			'local_addresses'
+		];
+
+		if (!parsed || parsed.ok !== true || +parsed.schema !== 1)
+			throw new Error('topology_snapshot_invalid');
+
+		fields.forEach(function(field) {
+			if (typeof parsed[field] !== 'string')
+				throw new Error('topology_snapshot_missing_' + field);
+		});
+
+		return parsed;
+	});
+}
+
+function topologySnapshotField(snapshot, field) {
+	return snapshot.then(function(value) {
+		return { stdout: String(value && value[field] || '') };
+	});
+}
+
+function topologyPollBackoffSeconds(failureCount, randomValue) {
+	var count = Math.max(1, +failureCount || 1);
+	var base = Math.min(TOPOLOGY_POLL_MAX_BACKOFF, TOPOLOGY_POLL_INTERVAL * Math.pow(2, count - 1));
+	var jitter = Math.floor(base * 0.2 * Math.max(0, Math.min(1, +randomValue || 0)));
+
+	return Math.min(TOPOLOGY_POLL_MAX_BACKOFF, base + jitter);
+}
+
+function recordPollFailure(owner, errorKey, category, message, err) {
+	var text = String(err || 'unknown');
+
+	if (owner[errorKey] !== text)
+		owner.recordDebugEvent('WARN', category, message + ': ' + text);
+
+	owner[errorKey] = text;
+}
+
+function recordPollRecovery(owner, errorKey, category, message) {
+	if (!owner[errorKey])
+		return;
+
+	owner.recordDebugEvent('INFO', category, message);
+	owner[errorKey] = '';
+}
+
+function refreshSource(name, promise, fallback, required) {
+	return {
+		name: String(name || 'unknown'),
+		promise: promise,
+		fallback: fallback,
+		required: !!required
+	};
+}
+
+function collectRefreshSources(sources) {
+	return Promise.all((sources || []).map(function(source) {
+		return Promise.resolve(source.promise).then(function(value) {
+			return {
+				name: source.name,
+				required: source.required,
+				ok: true,
+				value: value
+			};
+		}, function(err) {
+			return {
+				name: source.name,
+				required: source.required,
+				ok: false,
+				value: source.fallback,
+				error: String(err || 'unknown')
+			};
+		});
+	})).then(function(results) {
+		var failures = results.filter(function(result) {
+			return !result.ok;
+		});
+		var requiredFailures = failures.filter(function(result) {
+			return result.required;
+		});
+		var values;
+		var error;
+
+		if (requiredFailures.length) {
+			error = new Error('refresh_incomplete: ' + requiredFailures.map(function(result) {
+				return result.name;
+			}).join(','));
+			error.code = 'refresh_incomplete';
+			error.refreshFailures = requiredFailures.map(function(result) {
+				return result.name;
+			});
+			throw error;
+		}
+
+		values = results.map(function(result) {
+			return result.value;
+		});
+		values.refreshFailures = failures.map(function(result) {
+			return result.name;
+		});
+		return values;
+	});
 }
 
 function normalizeAsicDiscoveryName(value) {
@@ -662,9 +812,44 @@ function isLocallyAdministeredMac(mac) {
 }
 
 function isRealtimeSource(source) {
-	return source === 'neigh' || source === 'bridge' ||
-		source === 'wifi' || source === 'scan' || source === 'relay' ||
+	return source === 'neigh' || source === 'wifi' ||
+		source === 'scan' || source === 'relay' ||
 		source === 'mesh-client';
+}
+
+function classifyPresenceEvidence(entry) {
+	var sources = entry && entry.sources ? entry.sources : {};
+	var confirmed = [];
+	var recent = [];
+	var historical = [];
+
+	Object.keys(sources).forEach(function(source) {
+		if (!sources[source])
+			return;
+
+		if (isRealtimeSource(source))
+			confirmed.push(source);
+		else if (source === 'neigh-stale')
+			recent.push(source);
+		else
+			historical.push(source);
+	});
+
+	if (entry && entry.tailscaleOnline)
+		confirmed.push('tailscale-online');
+
+	if (entry && entry.isMeshNode && entry.meshNodeProbeFresh &&
+	    (entry.meshNodeAuthOk || entry.meshNodeCredentialsOk))
+		confirmed.push('repeater-probe');
+
+	if (confirmed.length)
+		return { state: 'confirmed', online: true, reasons: confirmed };
+	if (recent.length)
+		return { state: 'recent', online: false, reasons: recent };
+	if (historical.length)
+		return { state: 'historical', online: false, reasons: historical };
+
+	return { state: 'none', online: false, reasons: [] };
 }
 
 function markSource(entry, source) {
@@ -700,7 +885,6 @@ function hasAddressRealtimeSource(entry) {
 	return !!(
 		sources.neigh ||
 		sources.scan ||
-		sources.lease ||
 		sources.relay ||
 		entry && (entry.isTailnetPeer || entry.tailscaleOnline)
 	);
@@ -711,8 +895,7 @@ function hasWeakBridgeOnlyEvidence(entry) {
 
 	return !!(
 		sources.bridge &&
-		!hasIpLayerRealtimeSource(entry) &&
-		!sources.lease
+		!hasIpLayerRealtimeSource(entry)
 	);
 }
 
@@ -720,15 +903,15 @@ function hasConfiguredMeshNodePresence(entry) {
 	var sources = entry && entry.sources ? entry.sources : {};
 
 	return !!(entry && entry.isMeshNode && (
-		entry.meshNodeAuthOk ||
-		entry.meshNodeCredentialsOk ||
-		(+entry.meshNodeClientCount > 0) ||
+		(entry.meshNodeProbeFresh && (
+			entry.meshNodeAuthOk ||
+			entry.meshNodeCredentialsOk ||
+			(+entry.meshNodeClientCount > 0)
+		)) ||
 		sources.neigh ||
-		sources.lease ||
 		sources.scan ||
 		sources.relay ||
-		sources.wifi ||
-		(sources['neigh-stale'] && sources.bridge)
+		sources.wifi
 	));
 }
 
@@ -1015,6 +1198,18 @@ function parseBridgeMacs(stdout, portMap) {
 		if (!trimmed || /^port no/i.test(trimmed))
 			return;
 
+		m = trimmed.match(/^@@NETWORK_DEVICES_FDB\t([^\t]+)\t([^\t]+)\t([0-9a-f:]{17})$/i);
+		if (m) {
+			out.push({
+				mac: m[3].toLowerCase(),
+				linkType: 'wired',
+				source: 'bridge',
+				bridgePort: String(m[1]) + ':' + String(m[2]),
+				bridgeIfname: String(m[2])
+			});
+			return;
+		}
+
 		m = trimmed.match(/^(\d+)\s+([0-9a-f:]{17})\s+(yes|no)\s+/i);
 		if (m) {
 			if (String(m[3]).toLowerCase() === 'yes')
@@ -1030,11 +1225,21 @@ function parseBridgeMacs(stdout, portMap) {
 			return;
 		}
 
-		m = trimmed.match(/^([0-9a-f:]{17})\s+dev\s+(\S+)(?:\s+master\s+\S+)?(.*)$/i);
+		m = trimmed.match(/^([0-9a-f:]{17})\s+dev\s+(\S+)(.*)$/i);
 		if (!m || /\b(self|permanent)\b/i.test(m[3] || ''))
 			return;
 
-		out.push({ mac: m[1].toLowerCase(), linkType: 'wired', source: 'bridge' });
+		var masterMatch = String(m[3] || '').match(/\bmaster\s+(\S+)/i);
+		var bridgeName = masterMatch ? String(masterMatch[1]) : '';
+		var ifname = String(m[2] || '');
+
+		out.push({
+			mac: m[1].toLowerCase(),
+			linkType: 'wired',
+			source: 'bridge',
+			bridgePort: (bridgeName ? bridgeName + ':' : '') + ifname,
+			bridgeIfname: ifname
+		});
 	});
 
 	return out;
@@ -1057,8 +1262,15 @@ function parseBridgePortMap(stdout) {
 		if (/^bridge name\s+/i.test(trimmed))
 			return;
 
+		m = trimmed.match(/^@@NETWORK_DEVICES_BRIDGE\t([^\t]+)\t([^\t]+)$/);
+		if (m) {
+			portNo++;
+			map[String(portNo)] = String(m[2] || '').trim();
+			return;
+		}
+
 		if (!seenBridge) {
-			m = trimmed.match(/^br-lan\s+\S+\s+\S+\s+(\S+)$/);
+			m = trimmed.match(/^\S+\s+\S+\s+\S+\s+(\S+)$/);
 			if (!m)
 				return;
 
@@ -1177,6 +1389,60 @@ function parseIwinfoAssocBlock(stdout, ifname, ssid) {
 	});
 
 	return rows;
+}
+
+function parseWifiAssocDump(stdout) {
+	var groups = [];
+	var current = null;
+	var result = {
+		clientRows: [],
+		meshRows: [],
+		allRows: []
+	};
+
+	function flush() {
+		var rows;
+
+		if (!current)
+			return;
+
+		rows = parseIwinfoAssocBlock(current.lines.join('\n'), current.ifname, current.ssid);
+		if (current.role === 'mesh') {
+			rows.forEach(function(row) {
+				row.linkType = 'mesh-node';
+				row.meshKey = canonicalizeMac(row.mac);
+			});
+			result.meshRows = result.meshRows.concat(rows);
+		}
+		else {
+			result.clientRows = result.clientRows.concat(rows);
+		}
+
+		result.allRows = result.allRows.concat(rows);
+		current = null;
+	}
+
+	String(stdout || '').split(/\r?\n/).forEach(function(line) {
+		var marker = String(line || '').match(/^@@NETWORK_DEVICES_WIFI\t([^\t]+)\t([^\t]+)\t(.*)$/);
+
+		if (marker) {
+			flush();
+			current = {
+				ifname: String(marker[1] || '').trim(),
+				role: String(marker[2] || '').trim().toLowerCase(),
+				ssid: String(marker[3] || '').trim(),
+				lines: []
+			};
+			groups.push(current);
+			return;
+		}
+
+		if (current)
+			current.lines.push(line);
+	});
+	flush();
+
+	return result;
 }
 
 function wifiSignalIcon(signal) {
@@ -1770,14 +2036,6 @@ function collectWifiRows(wifiNetworks) {
 	});
 }
 
-function collectRawWifiRows(rawApOut, rawMesh24Out, rawMesh5Out) {
-	return [].concat(
-		parseIwinfoAssocBlock(rawApOut, 'phy0-ap0', ''),
-		parseIwinfoAssocBlock(rawMesh24Out, 'phy0-mesh0', 'Routerich-Mesh'),
-		parseIwinfoAssocBlock(rawMesh5Out, 'phy1-mesh0', 'Routerich-Mesh')
-	);
-}
-
 function collectPassiveRows(leasesData, hostHints, ipNeighOut, bridgeOut, bridgeShowOut, wifiRows, arpScanOut, tailscaleStatusOut) {
 	var leaseRows = collectLeaseRows(leasesData);
 	var sourceRows = splitConflictingWifiStationIdentity([].concat(
@@ -1910,8 +2168,9 @@ function buildMeshSavedMaps(meshProbeData, savedConfigOut) {
 	var byIp = Object.create(null);
 	var ignoredByKey = Object.create(null);
 	var ignoredByIp = Object.create(null);
+	var probeFresh = isMeshProbeDataFresh(meshProbeData);
 
-	function normalizeSavedItem(section) {
+	function normalizeSavedItem(section, fromProbe) {
 		return {
 			key: canonicalizeMac(section.key || section.meshMac || section.mesh_mac),
 			meshMac: String(section.meshMac || section.mesh_mac || '').trim().toLowerCase(),
@@ -1937,7 +2196,8 @@ function buildMeshSavedMaps(meshProbeData, savedConfigOut) {
 			dataTrust: String(section.dataTrust || section.data_trust || '').trim(),
 			dataWarning: String(section.dataWarning || section.data_warning || '').trim(),
 			dataSource: String(section.dataSource || section.data_source || '').trim(),
-			capabilities: normalizeProbeCapabilities(section.capabilities)
+			capabilities: normalizeProbeCapabilities(section.capabilities),
+			probeFresh: !!(fromProbe && probeFresh)
 		};
 	}
 
@@ -1967,11 +2227,11 @@ function buildMeshSavedMaps(meshProbeData, savedConfigOut) {
 	}
 
 	function addSavedItem(section) {
-		putSavedItem(normalizeSavedItem(section));
+		putSavedItem(normalizeSavedItem(section, false));
 	}
 
 	function enrichSavedItem(section) {
-		var item = normalizeSavedItem(section);
+		var item = normalizeSavedItem(section, true);
 		var target = (item.key && byKey[item.key]) || (item.ip && byIp[item.ip]);
 
 		if (!target) {
@@ -2004,6 +2264,7 @@ function buildMeshSavedMaps(meshProbeData, savedConfigOut) {
 		target.dataWarning = item.dataWarning;
 		target.dataSource = item.dataSource;
 		target.capabilities = item.capabilities;
+		target.probeFresh = item.probeFresh;
 		putSavedItem(target);
 	}
 
@@ -2116,17 +2377,6 @@ function scoreMeshCandidate(meshMac, candidateMac) {
 	return score;
 }
 
-function parseMeshNodeRows(rawMesh24Out, rawMesh5Out) {
-	return [].concat(
-		parseIwinfoAssocBlock(rawMesh24Out, 'phy0-mesh0', 'Routerich-Mesh'),
-		parseIwinfoAssocBlock(rawMesh5Out, 'phy1-mesh0', 'Routerich-Mesh')
-	).map(function(row) {
-		row.linkType = 'mesh-node';
-		row.meshKey = canonicalizeMac(row.mac);
-		return row;
-	});
-}
-
 function parseMeshProbeData(execResult) {
 	var parsed = {};
 	var stdout = execStdout(execResult);
@@ -2139,6 +2389,16 @@ function parseMeshProbeData(execResult) {
 	}
 
 	return parsed && typeof parsed === 'object' ? parsed : {};
+}
+
+function isMeshProbeDataFresh(meshProbeData) {
+	var status = String(meshProbeData && meshProbeData.cache_status || '').trim().toLowerCase();
+
+	if (status)
+		return status === 'fresh';
+
+	// Direct refresh output is generated before the cache wrapper adds a status.
+	return +((meshProbeData && meshProbeData.generated_at) || 0) > 0;
 }
 
 function normalizeProbeCapabilities(raw) {
@@ -2159,6 +2419,7 @@ function buildMeshProbeMaps(meshProbeData) {
 	var clientByMac = Object.create(null);
 	var clientsBySuffix = Object.create(null);
 	var hostNodesByMac = Object.create(null);
+	var cacheFresh = isMeshProbeDataFresh(meshProbeData);
 
 	function addClientAlias(mac, info) {
 		var suffix = macSuffixKey(mac);
@@ -2198,7 +2459,8 @@ function buildMeshProbeMaps(meshProbeData) {
 			dataTrust: String(probe.data_trust || '').trim(),
 			dataWarning: String(probe.data_warning || '').trim(),
 			dataSource: String(probe.data_source || '').trim(),
-			capabilities: normalizeProbeCapabilities(probe.capabilities)
+			capabilities: normalizeProbeCapabilities(probe.capabilities),
+			probeFresh: cacheFresh
 		};
 
 		if (item.key)
@@ -2224,7 +2486,8 @@ function buildMeshProbeMaps(meshProbeData) {
 				noise: client.noise,
 				rxRate: String(client.rx_rate || '').trim(),
 				txRate: String(client.tx_rate || '').trim(),
-				ifname: String(client.ifname || '').trim()
+				ifname: String(client.ifname || '').trim(),
+				probeFresh: cacheFresh
 			};
 
 			clientByMac[mac] = clientInfo;
@@ -2257,7 +2520,8 @@ function buildMeshProbeMaps(meshProbeData) {
 		byName: byName,
 		clientByMac: clientByMac,
 		clientsBySuffix: clientsBySuffix,
-		hostNodesByMac: hostNodesByMac
+		hostNodesByMac: hostNodesByMac,
+		cacheFresh: cacheFresh
 	};
 }
 
@@ -2324,6 +2588,7 @@ function collectMeshNodes(leasesData, hostHints, ipNeighOut, rawMeshRows, savedM
 			dataWarning: String(item && item.dataWarning || ''),
 			dataSource: String(item && item.dataSource || ''),
 			capabilities: item && item.capabilities || normalizeProbeCapabilities(null),
+			probeFresh: !!(item && item.probeFresh),
 			manual: true
 		});
 		rememberNode(nodes[nodes.length - 1]);
@@ -2388,7 +2653,8 @@ function collectMeshNodes(leasesData, hostHints, ipNeighOut, rawMeshRows, savedM
 			dataTrust: probe.dataTrust || '',
 			dataWarning: probe.dataWarning || '',
 			dataSource: probe.dataSource || '',
-			capabilities: probe.capabilities || normalizeProbeCapabilities(null)
+			capabilities: probe.capabilities || normalizeProbeCapabilities(null),
+			probeFresh: !!probe.probeFresh
 		};
 	}).filter(function(node) {
 		return !!node;
@@ -2438,6 +2704,7 @@ function applyMeshNodeMetadata(rows, meshNodes) {
 		row.meshNodeAuthOk = !!node.authOk;
 		row.meshNodeCredentialsOk = !!node.credentialsOk;
 		row.meshNodeClientCount = +node.clientCount || 0;
+		row.meshNodeProbeFresh = !!node.probeFresh;
 		row.name = displayNameOrDefault(chooseName(row));
 	});
 
@@ -2529,11 +2796,18 @@ function applyMeshDownstreamWiredRows(rows, meshNodes) {
 			return (row.ip && item.ip && row.ip === item.ip) ||
 				(rowMac && nodeMac && rowMac === nodeMac);
 		});
+		var confirmedWiredNode;
 
 		if (!node || !row.bridgePort)
 			return;
 
-		if (!hasBridgeBackhaulPortEvidence(node) && !hasBridgeBackhaulPortEvidence(row))
+		confirmedWiredNode = row.linkType === 'wired' && hasConfiguredMeshNodePresence(row);
+		if (!confirmedWiredNode &&
+		    !hasBridgeBackhaulPortEvidence(node) &&
+		    !hasBridgeBackhaulPortEvidence(row))
+			return;
+		if ((row.linkType === 'wifi-bridge' || row.linkType === 'downstream') &&
+		    !hasDirectWifiEvidence(row))
 			return;
 
 		nodeByPort[row.bridgePort] = {
@@ -2547,7 +2821,7 @@ function applyMeshDownstreamWiredRows(rows, meshNodes) {
 		var node;
 		var rowMac;
 
-		if (isTailnetRow(row))
+		if (isTailnetRow(row) || row.isMeshNode)
 			return;
 
 		if (row.linkType === 'wifi' || row.linkType === 'wifi-bridge' || !row.bridgePort)
@@ -2661,7 +2935,7 @@ function applyObservedRelayDownstreamRows(rows, ipNeighOut, staticHostsOut) {
 		var observedCanon = canonicalizeMac(observedMac);
 		var parentName = savedParent ? displayNameOrDefault(savedParent.name || savedParent.hostname || savedParent.hintName || savedParent.vendor || savedParent.ip) : '';
 
-		if (isTailnetRow(row))
+		if (isTailnetRow(row) || row.isMeshNode)
 			return;
 
 		if (!ip)
@@ -2742,7 +3016,7 @@ function applyObservedRelayParentInfraRows(rows, ipNeighOut, staticHostsOut) {
 			var explicitCanon = canonicalizeMac((saved && saved.mac) || (row && row.mac));
 			var hasDownstreamClient = false;
 
-			if (isTailnetRow(row))
+			if (isTailnetRow(row) || row.isMeshNode)
 				return;
 
 			if (!row || !explicitCanon || explicitCanon !== observedCanon)
@@ -2818,7 +3092,7 @@ function applyObservedRelayParentRows(rows, ipNeighOut, staticHostsOut) {
 		var observedCanon = canonicalizeMac(observedMac);
 		var parentName = parent ? displayNameOrDefault(parent.name || parent.hostname || parent.hintName || parent.vendor || parent.ip) : '';
 
-		if (isTailnetRow(row))
+		if (isTailnetRow(row) || row.isMeshNode)
 			return;
 
 		if (!ip || !parent || !parentName)
@@ -2901,13 +3175,123 @@ function applyMeshClientRows(rows, probeMaps) {
 
 		row.linkType = 'wifi-bridge';
 		row.wifiBridgeName = client.nodeName || row.wifiBridgeName || row.bridgeIfname || 'mesh';
-		row.signal = client.signal;
-		row.noise = client.noise;
-		row.rxRate = client.rxRate;
-		row.txRate = client.txRate;
 		row.meshNodeIp = client.nodeIp;
 		row.meshIfname = client.ifname;
-		markSource(row, 'mesh-client');
+		if (client.probeFresh) {
+			row.signal = client.signal;
+			row.noise = client.noise;
+			row.rxRate = client.rxRate;
+			row.txRate = client.txRate;
+			markSource(row, 'mesh-client');
+		}
+		else {
+			row.signal = null;
+			row.noise = null;
+			row.rxRate = '';
+			row.txRate = '';
+			markSource(row, 'mesh-client-stale');
+		}
+	});
+
+	return rows;
+}
+
+function applyProxyRepeaterClientRows(rows, meshNodes, probeMaps) {
+	var candidates = [];
+
+	if (!probeMaps || !probeMaps.cacheFresh)
+		return rows;
+
+	(meshNodes || []).forEach(function(node) {
+		var baseMac = String(node && (node.meshMac || node.mesh_mac || node.mac) || '').trim().toLowerCase();
+		var nodeKey = canonicalizeMac(baseMac);
+		var probe = (node && node.ip && probeMaps.byIp[node.ip]) ||
+			(nodeKey && probeMaps.byKey[nodeKey]) || null;
+		var upstream = baseMac && probeMaps.clientByMac[baseMac];
+		var topologyUnavailable;
+
+		if (!node || !probe || !probe.authOk || !upstream || !upstream.probeFresh)
+			return;
+		if (!isLocallyAdministeredMac(baseMac))
+			return;
+
+		topologyUnavailable = probe.topologyStatus === 'unavailable_demo_data' ||
+			probe.dataTrust === 'demo' ||
+			probe.dataWarning === 'tplink_demo_data';
+		if (!topologyUnavailable)
+			return;
+
+		candidates.push({
+			node: node,
+			baseMac: baseMac,
+			prefix: macPrefix(baseMac),
+			upstream: upstream,
+			matches: 0
+		});
+	});
+
+	(rows || []).forEach(function(row) {
+		var mac = String(row && row.mac || '').trim().toLowerCase();
+		var sources = row && row.sources ? row.sources : {};
+		var client = mac && probeMaps.clientByMac[mac];
+		var matches;
+		var selected;
+
+		if (!row || !row.ip || !mac || row.isMeshNode || isTailnetRow(row))
+			return;
+		if (sources.wifi || !sources['mesh-client'] || !client || !client.probeFresh)
+			return;
+
+		matches = candidates.filter(function(candidate) {
+			var sameParent = false;
+
+			if (!candidate.prefix || macPrefix(mac) !== candidate.prefix)
+				return false;
+			if (mac === candidate.baseMac || isAdjacentInterfaceMac(mac, candidate.baseMac, 4))
+				return false;
+
+			if (client.nodeKey && candidate.upstream.nodeKey)
+				sameParent = client.nodeKey === candidate.upstream.nodeKey;
+			else if (client.nodeIp && candidate.upstream.nodeIp)
+				sameParent = client.nodeIp === candidate.upstream.nodeIp;
+
+			return sameParent;
+		});
+
+		// More than one matching repeater means that the topology is ambiguous.
+		if (matches.length !== 1)
+			return;
+
+		selected = matches[0];
+		selected.matches++;
+		row.linkType = 'wifi-bridge';
+		row.wifiBridgeName = displayNameOrDefault(
+			selected.node.name ||
+			selected.node.model ||
+			selected.node.vendor ||
+			selected.node.ip
+		);
+		row.meshNodeIp = selected.node.ip || '';
+		row.meshIfname = client.ifname || row.meshIfname || '';
+		row.signal = null;
+		row.noise = null;
+		row.rxRate = '';
+		row.txRate = '';
+		row.topologyPending = false;
+		row.topologyPendingVia = '';
+		row.proxyTopologyInferred = true;
+		markSource(row, 'repeater-proxy');
+	});
+
+	candidates.forEach(function(candidate) {
+		if (!candidate.matches)
+			return;
+
+		candidate.node.clientCount = candidate.matches;
+		candidate.node.proxyClientCount = candidate.matches;
+		candidate.node.topologyStatus = 'available_proxy_inferred';
+		candidate.node.dataTrust = 'derived';
+		candidate.node.dataSource = 'upstream AP proxy associations';
 	});
 
 	return rows;
@@ -3143,28 +3527,16 @@ function applyTrafficHistoryRows(rows, historyState) {
 
 function applyRealtimeStatusRows(rows) {
 	(rows || []).forEach(function(row) {
-		var sources = row && row.sources ? row.sources : {};
-		var confirmedMeshWifi = row.linkType === 'wifi-bridge' && (row.signal != null || !!sources['mesh-client']);
-		var confirmedDirectWifi = row.linkType === 'wifi' && hasDirectWifiEvidence(row);
-		var confirmedMeshNode = hasConfiguredMeshNodePresence(row);
+		var presence;
 
 		if (isTailnetRow(row)) {
 			normalizeTailnetRow(row);
-			row.online = !!row.tailscaleOnline;
-			return;
 		}
 
-		if (confirmedMeshNode) {
-			row.online = true;
-			return;
-		}
-
-		if (hasWeakBridgeOnlyEvidence(row) && (row.isSavedDevice || row.sources && row.sources.hint)) {
-			row.online = false;
-			return;
-		}
-
-		row.online = !!(row.tailscaleOnline || confirmedDirectWifi || confirmedMeshWifi || hasAnyRealtimeSource(row));
+		presence = classifyPresenceEvidence(row);
+		row.presenceState = presence.state;
+		row.presenceReasons = presence.reasons;
+		row.online = presence.online;
 	});
 
 	return rows;
@@ -3547,7 +3919,7 @@ function applyBridgePortTopologyRows(rows) {
 			if (isTailnetRow(row))
 				return;
 
-			if (!row || row === parent || hasDirectWifiEvidence(row))
+			if (!row || row === parent || row.isMeshNode || hasDirectWifiEvidence(row))
 				return;
 
 			if (samePrefixExtender && /^bridge$/i.test(String(row.name || row.hostname || row.hintName || '').trim())) {
@@ -3590,7 +3962,7 @@ function applyCurrentBridgePortParentHints(rows) {
 	(rows || []).forEach(function(row) {
 		var parentName;
 
-		if (!row || isTailnetRow(row) || hasDirectWifiEvidence(row))
+		if (!row || isTailnetRow(row) || row.isMeshNode || hasDirectWifiEvidence(row))
 			return;
 		if (row.linkType !== 'wifi-bridge')
 			return;
@@ -3606,8 +3978,7 @@ function applyCurrentBridgePortParentHints(rows) {
 }
 
 function applyRepeaterTopologyConfidenceRows(rows, meshNodes, probeMaps, meshProbeData) {
-	var cacheStatus = String(meshProbeData && meshProbeData.cache_status || '').trim().toLowerCase();
-	var cacheFresh = cacheStatus === 'fresh';
+	var cacheFresh = isMeshProbeDataFresh(meshProbeData);
 	var nodeByIp = Object.create(null);
 	var nodeByName = Object.create(null);
 
@@ -3630,7 +4001,16 @@ function applyRepeaterTopologyConfidenceRows(rows, meshNodes, probeMaps, meshPro
 		var probeNode;
 		var topologyAuthoritative;
 
-		if (!row || isTailnetRow(row) || isInfrastructureDevice(row) || row.asicWiredOnly || sources.wifi)
+		if (!row || isTailnetRow(row))
+			return;
+
+		if (sources['repeater-proxy']) {
+			row.topologyPending = false;
+			row.topologyPendingVia = '';
+			return;
+		}
+
+		if (isInfrastructureDevice(row) || row.asicWiredOnly || sources.wifi)
 			return;
 
 		if (row.linkType !== 'wifi-bridge' && row.linkType !== 'downstream' &&
@@ -3657,9 +4037,9 @@ function applyRepeaterTopologyConfidenceRows(rows, meshNodes, probeMaps, meshPro
 			probeNode.capabilities.canClients
 		);
 
-		if (!cacheFresh && sources['mesh-client']) {
-			row.topologyPending = false;
-			row.topologyPendingVia = '';
+		if (sources['mesh-client-stale']) {
+			row.topologyPending = true;
+			row.topologyPendingVia = parentName || String(row.bridgeIfname || '').trim();
 			return;
 		}
 
@@ -4046,7 +4426,23 @@ function applyLinkTypeFallbacks(rows) {
 	return rows;
 }
 
-function filterDisplayRows(rows, selfIp) {
+function parseLocalAddresses(value) {
+	var addresses = Object.create(null);
+
+	String(value || '').split(/\s+/).forEach(function(ip) {
+		ip = String(ip || '').trim();
+		if (isValidIpv4Address(ip))
+			addresses[ip] = true;
+	});
+
+	return addresses;
+}
+
+function isLocalRouterAddress(ip, value) {
+	return !!parseLocalAddresses(value)[String(ip || '').trim()];
+}
+
+function filterDisplayRows(rows, selfAddresses) {
 	return (rows || []).filter(function(row) {
 		var name = String(row.name || row.hostname || row.hintName || '');
 		var ip = String(row.ip || '');
@@ -4060,16 +4456,13 @@ function filterDisplayRows(rows, selfIp) {
 		if (/home\.arpa$/i.test(name))
 			return false;
 
-		if (selfIp && ip === selfIp)
+		if (isLocalRouterAddress(ip, selfAddresses))
 			return false;
 
 		if (isTailnetAddress(ip) && !row.isTailnetPeer)
 			return false;
 
 		if (/^169\.254\./.test(ip))
-			return false;
-
-		if (/^192\.168\.8\./.test(ip))
 			return false;
 
 		return true;
@@ -4142,6 +4535,7 @@ function duplicateRowScore(row) {
 function mergeDisplayRowDetails(target, source) {
 	var sourceSources = source && source.sources ? source.sources : {};
 	var targetSources = target && target.sources ? target.sources : {};
+	var sourceHasProxyTopology = !!(source && sourceSources['repeater-proxy']);
 	var sourceHasMeshMetrics = !!(
 		source &&
 		source.linkType === 'wifi-bridge' &&
@@ -4198,7 +4592,21 @@ function mergeDisplayRowDetails(target, source) {
 		target.topologyPendingVia = '';
 	}
 
-	if (sourceHasMeshMetrics && !targetHasDirectWifi) {
+	if (sourceHasProxyTopology) {
+		target.linkType = 'wifi-bridge';
+		target.wifiBridgeName = source.wifiBridgeName || target.wifiBridgeName;
+		target.meshNodeIp = source.meshNodeIp || target.meshNodeIp;
+		target.meshIfname = source.meshIfname || target.meshIfname;
+		target.signal = null;
+		target.noise = null;
+		target.rxRate = '';
+		target.txRate = '';
+		target.topologyPending = false;
+		target.topologyPendingVia = '';
+		target.proxyTopologyInferred = true;
+	}
+
+	if (sourceHasMeshMetrics && !targetHasDirectWifi && !(target.sources || {})['repeater-proxy']) {
 		target.linkType = 'wifi-bridge';
 		target.wifiBridgeName = source.wifiBridgeName || target.wifiBridgeName;
 		target.meshNodeIp = source.meshNodeIp || target.meshNodeIp;
@@ -4295,36 +4703,36 @@ return view.extend({
 
 	load: function() {
 		var self = this;
+		var topologySnapshot = callTopologySnapshot();
 
 		this.showInitialLoadStatus();
 
 		return Promise.all([
 			L.resolveDefault(callLuciDHCPLeases(), {}),
 			L.resolveDefault(callLuciHostHints(), {}),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'ip neigh show dev br-lan 2>/dev/null || ip neigh show 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'brctl showmacs br-lan 2>/dev/null || bridge fdb show br br-lan 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'brctl show 2>/dev/null || true' ]), { stdout: '' }),
+			L.resolveDefault(topologySnapshotField(topologySnapshot, 'neighbors'), { stdout: '' }),
+			L.resolveDefault(topologySnapshotField(topologySnapshot, 'bridge_fdb'), { stdout: '' }),
+			L.resolveDefault(topologySnapshotField(topologySnapshot, 'bridge_show'), { stdout: '' }),
 			L.resolveDefault(network.getWifiNetworks(), []),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'iwinfo phy0-ap0 assoclist 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'iwinfo phy0-mesh0 assoclist 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'iwinfo phy1-mesh0 assoclist 2>/dev/null || true' ]), { stdout: '' }),
+			L.resolveDefault(topologySnapshotField(topologySnapshot, 'wifi_assoc_all'), { stdout: '' }),
+			L.resolveDefault(Promise.resolve({ stdout: '' }), { stdout: '' }),
+			L.resolveDefault(Promise.resolve({ stdout: '' }), { stdout: '' }),
 			L.resolveDefault(callBlockUsersGetUsers(), []),
 			L.resolveDefault(callExec(MESH_HELPER_PATH, [ 'probe' ]), { stdout: '{"probes":[]}' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'for ip in $(ip neigh show dev br-lan 2>/dev/null | awk \'/^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+ .*lladdr/ && $1 !~ /^169\\./ {print $1}\'); do mac=$(ip neigh show dev br-lan 2>/dev/null | awk -v ip=\"$ip\" \'$1==ip {print tolower($5); exit}\'); [ -n \"$mac\" ] || continue; body=$(uclient-fetch -q -T 2 -O - \"http://$ip/\" 2>/dev/null | head -n 40); printf \"%s\" \"$body\" | grep -qi \"LuCI\" || continue; title=$(printf \"%s\" \"$body\" | sed -n \"s:.*<title>\\([^<]*\\)</title>.*:\\1:p\" | head -n 1 | tr -d \"\\r\\n\\t\"); printf \"%s\\t%s\\t%s\\n\" \"$ip\" \"$mac\" \"$title\"; done' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'uci -q show dhcp 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', NETWORK_DEVICES_UCI_SAFE_CMD ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'uci -q get network.lan.ipaddr 2>/dev/null || true' ]), { stdout: '' }),
+			L.resolveDefault(callStatus('luci-candidates'), { stdout: '' }),
+			L.resolveDefault(topologySnapshotField(topologySnapshot, 'dhcp_config'), { stdout: '' }),
+			L.resolveDefault(topologySnapshotField(topologySnapshot, 'device_config'), { stdout: '' }),
+			L.resolveDefault(topologySnapshotField(topologySnapshot, 'local_addresses'), { stdout: '' }),
 			L.resolveDefault(callExec(ROUTE_HELPER_PATH, [ 'list' ]), { stdout: '{}' }),
 			L.resolveDefault(Promise.resolve({ stdout: '{}' }), { stdout: '{}' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'tailscale status --json 2>/dev/null || true' ]), { stdout: '{}' }),
+			L.resolveDefault(callStatus('tailscale'), { stdout: '{}' }),
 			L.resolveDefault(callExec(ACCESS_CONTROL_HELPER_PATH, [ 'list' ]), { stdout: '{}' }),
 			L.resolveDefault(callAsicDiscoveryScan(), { stdout: '{"ok":true,"devices":[]}' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'opkg list-installed 2>/dev/null | sed -n "s/^' + PACKAGE_NAME + ' - //p" | head -n 1' ]), { stdout: '' })
+			L.resolveDefault(callStatus('package-version'), { stdout: '' })
 		]).then(function(res) {
 			return collectWifiRows(res[5] || []).then(function(wifiRows) {
-				var rawApRows = parseIwinfoAssocBlock(execStdout(res[6]), 'phy0-ap0', '');
-				var rawMeshRows = parseMeshNodeRows(execStdout(res[7]), execStdout(res[8]));
-				return res.concat([ rawApRows, rawMeshRows, rawApRows.concat(rawMeshRows, wifiRows) ]);
+				var rawWifi = parseWifiAssocDump(execStdout(res[6]));
+				return res.concat([ rawWifi.clientRows, rawWifi.meshRows, rawWifi.allRows.concat(wifiRows) ]);
 			});
 		}).finally(function() {
 			self.hideInitialLoadStatus();
@@ -4634,6 +5042,8 @@ return view.extend({
 
 	setShowTailscale: function(nextValue) {
 		this.currentShowTailscale = !!nextValue;
+		if (this.currentShowTailscale)
+			this.tailscaleStatusFetchedAt = 0;
 
 		if (this.deviceWrap)
 			dom.content(this.deviceWrap, [ this.renderTable(this.currentRows || []) ]);
@@ -5031,7 +5441,7 @@ return view.extend({
 		var deviceHintsOut = execStdout(data[13]);
 		var savedMaps = buildMeshSavedMaps(probeData, deviceHintsOut);
 		var probeMaps = buildMeshProbeMaps(probeData);
-		var selfIp = String(execStdout(data[14]) || '').trim();
+		var selfAddresses = String(execStdout(data[14]) || '').trim();
 		var routeState = parseRouteSectionsData(data[15]);
 		var parsedHistoryState = parseTrafficHistoryData(data[16]);
 		var historyState = parsedHistoryState.available ? parsedHistoryState :
@@ -5082,6 +5492,7 @@ return view.extend({
 		rows = applySavedPriorityLevels(rows, deviceHintsOut);
 		rows = applyMeshNodeMetadata(rows, meshNodes);
 		rows = filterAuxiliaryRepeaterInterfaceRows(rows, meshNodes);
+		rows = applyProxyRepeaterClientRows(rows, meshNodes, probeMaps);
 		rows = applyMeshDownstreamWiredRows(rows, meshNodes);
 		rows = applyObservedRelayParentInfraRows(rows, execStdout(data[2]), staticHostsOut);
 		rows = applyObservedRelayDownstreamRows(rows, execStdout(data[2]), staticHostsOut);
@@ -5115,51 +5526,136 @@ return view.extend({
 						accessState
 					)
 				, routeState),
-				selfIp
+				selfAddresses
 			)), execStdout(data[2]), staticHostsOut), asicDiscovery)),
 			meshNodes: meshNodes,
 			routeState: routeState,
 			accessState: accessState,
 			historyState: historyState,
-			selfIp: selfIp,
+			selfIp: selfAddresses,
 			staticHosts: staticHosts
 		};
 	},
 
 	refreshData: function(withArpScan) {
-		return Promise.all([
-			L.resolveDefault(callLuciDHCPLeases(), {}),
-			L.resolveDefault(callLuciHostHints(), {}),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'ip neigh show dev br-lan 2>/dev/null || ip neigh show 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'brctl showmacs br-lan 2>/dev/null || bridge fdb show br br-lan 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'brctl show 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(network.getWifiNetworks(), []),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'iwinfo phy0-ap0 assoclist 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'iwinfo phy0-mesh0 assoclist 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'iwinfo phy1-mesh0 assoclist 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callBlockUsersGetUsers(), []),
-			L.resolveDefault(callExec(MESH_HELPER_PATH, [ 'probe' ]), { stdout: '{"probes":[]}' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'for ip in $(ip neigh show dev br-lan 2>/dev/null | awk \'/^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+ .*lladdr/ && $1 !~ /^169\\./ {print $1}\'); do mac=$(ip neigh show dev br-lan 2>/dev/null | awk -v ip=\"$ip\" \'$1==ip {print tolower($5); exit}\'); [ -n \"$mac\" ] || continue; body=$(uclient-fetch -q -T 2 -O - \"http://$ip/\" 2>/dev/null | head -n 40); printf \"%s\" \"$body\" | grep -qi \"LuCI\" || continue; title=$(printf \"%s\" \"$body\" | sed -n \"s:.*<title>\\([^<]*\\)</title>.*:\\1:p\" | head -n 1 | tr -d \"\\r\\n\\t\"); printf \"%s\\t%s\\t%s\\n\" \"$ip\" \"$mac\" \"$title\"; done' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'uci -q show dhcp 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', NETWORK_DEVICES_UCI_SAFE_CMD ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'uci -q get network.lan.ipaddr 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec(ROUTE_HELPER_PATH, [ 'list' ]), { stdout: '{}' }),
-			L.resolveDefault(Promise.resolve({ stdout: '{}' }), { stdout: '{}' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'tailscale status --json 2>/dev/null || true' ]), { stdout: '{}' }),
-			L.resolveDefault(callExec(ACCESS_CONTROL_HELPER_PATH, [ 'list' ]), { stdout: '{}' }),
-			L.resolveDefault(callAsicDiscoveryScan(), { stdout: '{"ok":true,"devices":[]}' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', withArpScan ? 'arp-scan --interface=br-lan --localnet 2>/dev/null || true' : 'true' ]), { stdout: '' })
+		var topologySnapshot = callTopologySnapshot();
+
+		return collectRefreshSources([
+			refreshSource('dhcp-leases', callLuciDHCPLeases(), {}, true),
+			refreshSource('host-hints', callLuciHostHints(), {}, true),
+			refreshSource('neighbors', topologySnapshotField(topologySnapshot, 'neighbors'), { stdout: '' }, true),
+			refreshSource('bridge-fdb', topologySnapshotField(topologySnapshot, 'bridge_fdb'), { stdout: '' }, true),
+			refreshSource('bridge-show', topologySnapshotField(topologySnapshot, 'bridge_show'), { stdout: '' }, true),
+			refreshSource('wifi-networks', network.getWifiNetworks(), [], false),
+			refreshSource('wifi-assoc-all', topologySnapshotField(topologySnapshot, 'wifi_assoc_all'), { stdout: '' }, true),
+			refreshSource('wifi-mesh-2g-unused', Promise.resolve({ stdout: '' }), { stdout: '' }, false),
+			refreshSource('wifi-mesh-5g-unused', Promise.resolve({ stdout: '' }), { stdout: '' }, false),
+			refreshSource('traffic-live', callBlockUsersGetUsers(), [], false),
+			refreshSource('mesh-probe', callExec(MESH_HELPER_PATH, [ 'probe' ]), { stdout: '{"probes":[]}' }, true),
+			refreshSource('luci-candidates', callStatus('luci-candidates'), { stdout: '' }, false),
+			refreshSource('dhcp-config', topologySnapshotField(topologySnapshot, 'dhcp_config'), { stdout: '' }, true),
+			refreshSource('device-config', topologySnapshotField(topologySnapshot, 'device_config'), { stdout: '' }, true),
+			refreshSource('local-addresses', topologySnapshotField(topologySnapshot, 'local_addresses'), { stdout: '' }, true),
+			refreshSource('routes', callExec(ROUTE_HELPER_PATH, [ 'list' ]), { stdout: '{}' }, false),
+			refreshSource('traffic-history-unused', Promise.resolve({ stdout: '{}' }), { stdout: '{}' }, false),
+			refreshSource('tailscale', callStatus('tailscale'), { stdout: '{}' }, true),
+			refreshSource('access-control', callExec(ACCESS_CONTROL_HELPER_PATH, [ 'list' ]), { stdout: '{}' }, false),
+			refreshSource('asic-discovery', callAsicDiscoveryScan(), { stdout: '{"ok":true,"devices":[]}' }, false),
+			refreshSource('arp-scan', withArpScan ? callStatus('arp-scan') : Promise.resolve({ stdout: '' }), { stdout: '' }, false)
 		]).then(function(res) {
 			return collectWifiRows(res[5] || []).then(function(wifiRows) {
-				var rawApRows = parseIwinfoAssocBlock(execStdout(res[6]), 'phy0-ap0', '');
-				var rawMeshRows = parseMeshNodeRows(execStdout(res[7]), execStdout(res[8]));
-				return res.concat([ rawApRows, rawMeshRows, rawApRows.concat(rawMeshRows, wifiRows) ]);
+				var rawWifi = parseWifiAssocDump(execStdout(res[6]));
+				var out = res.concat([ rawWifi.clientRows, rawWifi.meshRows, rawWifi.allRows.concat(wifiRows) ]);
+				out.refreshFailures = res.refreshFailures || [];
+				out.tailscaleFetchedAt = Date.now();
+				return out;
 			});
 		});
 	},
 
 	makeExecResult: function(stdout) {
 		return { stdout: String(stdout || '') };
+	},
+
+	claimBackgroundPollingLease: function() {
+		var ownerId = this.backgroundPollOwnerId || (this.backgroundPollOwnerId = makeBackgroundPollOwnerId());
+		var now = Date.now();
+		var stored;
+		var lease;
+
+		if (document.hidden)
+			return false;
+
+		try {
+			if (!window.localStorage)
+				return true;
+
+			stored = window.localStorage.getItem(BACKGROUND_POLL_OWNER_KEY);
+			if (!backgroundPollingLeaseCanBeClaimed(stored, ownerId, now))
+				return false;
+
+			lease = makeBackgroundPollingLease(ownerId, now, BACKGROUND_POLL_LEASE_MS);
+			window.localStorage.setItem(BACKGROUND_POLL_OWNER_KEY, JSON.stringify(lease));
+			stored = parseJsonSafe(window.localStorage.getItem(BACKGROUND_POLL_OWNER_KEY));
+			return !!stored && String(stored.owner_id || '') === ownerId;
+		}
+		catch (e) {
+			return true;
+		}
+	},
+
+	releaseBackgroundPollingLease: function() {
+		var stored;
+
+		try {
+			if (!window.localStorage)
+				return;
+
+			stored = parseJsonSafe(window.localStorage.getItem(BACKGROUND_POLL_OWNER_KEY));
+			if (stored && String(stored.owner_id || '') === String(this.backgroundPollOwnerId || ''))
+				window.localStorage.removeItem(BACKGROUND_POLL_OWNER_KEY);
+		}
+		catch (e) {}
+	},
+
+	installBackgroundPollingLeaseLifecycle: function() {
+		var self = this;
+
+		if (this.backgroundPollingLeaseLifecycleInstalled)
+			return;
+
+		this.backgroundPollingLeaseLifecycleInstalled = true;
+		window.addEventListener('pagehide', function() {
+			self.releaseBackgroundPollingLease();
+		});
+		document.addEventListener('visibilitychange', function() {
+			if (document.hidden)
+				self.releaseBackgroundPollingLease();
+		});
+	},
+
+	refreshTailscaleStatusIfDue: function() {
+		var self = this;
+		var cached = this.makeExecResult(this.currentTailscaleStatusOut || '{}');
+
+		if (!shouldRefreshTailscaleStatus(
+			this.currentShowTailscale,
+			this.tailscaleStatusFetchedAt,
+			Date.now(),
+			TAILSCALE_POLL_INTERVAL
+		))
+			return Promise.resolve(cached);
+
+		return L.resolveDefault(callStatus('tailscale'), cached).then(function(result) {
+			var stdout = execStdout(result);
+
+			if (stdout) {
+				self.currentTailscaleStatusOut = stdout;
+				self.tailscaleStatusFetchedAt = Date.now();
+			}
+
+			return self.makeExecResult(self.currentTailscaleStatusOut || '{}');
+		});
 	},
 
 	parseThemeColor: function(value) {
@@ -5311,37 +5807,37 @@ return view.extend({
 	refreshDataLite: function() {
 		var self = this;
 		var cachedMeshProbe = this.currentMeshProbeOut || '{"probes":[]}';
-		var cachedLuciCandidates = this.currentLuciCandidatesOut || '';
-		var cachedAsicDiscovery = this.currentAsicDiscoveryOut || '{"ok":true,"devices":[]}';
+		var cachedTailscale = this.currentTailscaleStatusOut || '{}';
+		var topologySnapshot = callTopologySnapshot();
 
-		return Promise.all([
-			L.resolveDefault(callLuciDHCPLeases(), {}),
-			L.resolveDefault(callLuciHostHints(), {}),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'ip neigh show dev br-lan 2>/dev/null || ip neigh show 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'brctl showmacs br-lan 2>/dev/null || bridge fdb show br br-lan 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'brctl show 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(network.getWifiNetworks(), []),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'iwinfo phy0-ap0 assoclist 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'iwinfo phy0-mesh0 assoclist 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'iwinfo phy1-mesh0 assoclist 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callBlockUsersGetUsers(), []),
-			L.resolveDefault(Promise.resolve(self.makeExecResult(cachedMeshProbe)), { stdout: '{"probes":[]}' }),
-			L.resolveDefault(Promise.resolve(self.makeExecResult(cachedLuciCandidates)), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'uci -q show dhcp 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', NETWORK_DEVICES_UCI_SAFE_CMD ]), { stdout: '' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'uci -q get network.lan.ipaddr 2>/dev/null || true' ]), { stdout: '' }),
-			L.resolveDefault(callExec(ROUTE_HELPER_PATH, [ 'list' ]), { stdout: '{}' }),
-			L.resolveDefault(Promise.resolve(self.makeExecResult('{}')), { stdout: '{}' }),
-			L.resolveDefault(callExec('/bin/sh', [ '-c', 'tailscale status --json 2>/dev/null || true' ]), { stdout: '{}' }),
-			L.resolveDefault(callExec(ACCESS_CONTROL_HELPER_PATH, [ 'list' ]), { stdout: '{}' }),
-			L.resolveDefault(Promise.resolve(self.makeExecResult(cachedAsicDiscovery)), { stdout: '{"ok":true,"devices":[]}' }),
-			L.resolveDefault(Promise.resolve(self.makeExecResult('')), { stdout: '' })
+		return collectRefreshSources([
+			refreshSource('dhcp-leases', callLuciDHCPLeases(), {}, true),
+			refreshSource('host-hints', callLuciHostHints(), {}, true),
+			refreshSource('neighbors', topologySnapshotField(topologySnapshot, 'neighbors'), { stdout: '' }, true),
+			refreshSource('bridge-fdb', topologySnapshotField(topologySnapshot, 'bridge_fdb'), { stdout: '' }, true),
+			refreshSource('bridge-show', topologySnapshotField(topologySnapshot, 'bridge_show'), { stdout: '' }, true),
+			refreshSource('wifi-networks', network.getWifiNetworks(), [], false),
+			refreshSource('wifi-assoc-all', topologySnapshotField(topologySnapshot, 'wifi_assoc_all'), { stdout: '' }, true),
+			refreshSource('wifi-mesh-2g-unused', Promise.resolve({ stdout: '' }), { stdout: '' }, false),
+			refreshSource('wifi-mesh-5g-unused', Promise.resolve({ stdout: '' }), { stdout: '' }, false),
+			refreshSource('traffic-live', callBlockUsersGetUsers(), [], false),
+			refreshSource('mesh-probe-cache', Promise.resolve(this.makeExecResult(cachedMeshProbe)), { stdout: '{"probes":[]}' }, true),
+			refreshSource('luci-candidates', callStatus('luci-candidates'), { stdout: '' }, false),
+			refreshSource('dhcp-config', topologySnapshotField(topologySnapshot, 'dhcp_config'), { stdout: '' }, true),
+			refreshSource('device-config', topologySnapshotField(topologySnapshot, 'device_config'), { stdout: '' }, true),
+			refreshSource('local-addresses', topologySnapshotField(topologySnapshot, 'local_addresses'), { stdout: '' }, true),
+			refreshSource('routes', callExec(ROUTE_HELPER_PATH, [ 'list' ]), { stdout: '{}' }, false),
+			refreshSource('traffic-history-unused', Promise.resolve(self.makeExecResult('{}')), { stdout: '{}' }, false),
+			refreshSource('tailscale-cache', Promise.resolve(this.makeExecResult(cachedTailscale)), { stdout: '{}' }, true),
+			refreshSource('access-control', callExec(ACCESS_CONTROL_HELPER_PATH, [ 'list' ]), { stdout: '{}' }, false),
+			refreshSource('asic-discovery', callAsicDiscoveryScan(), { stdout: '{"ok":true,"devices":[]}' }, false),
+			refreshSource('arp-scan-unused', Promise.resolve(this.makeExecResult('')), { stdout: '' }, false)
 		]).then(function(res) {
 			return collectWifiRows(res[5] || []).then(function(wifiRows) {
-				var rawApRows = parseIwinfoAssocBlock(execStdout(res[6]), 'phy0-ap0', '');
-				var rawMeshRows = parseMeshNodeRows(execStdout(res[7]), execStdout(res[8]));
-				var out = res.concat([ rawApRows, rawMeshRows, rawApRows.concat(rawMeshRows, wifiRows) ]);
+				var rawWifi = parseWifiAssocDump(execStdout(res[6]));
+				var out = res.concat([ rawWifi.clientRows, rawWifi.meshRows, rawWifi.allRows.concat(wifiRows) ]);
 				out.isLightRefresh = true;
+				out.refreshFailures = res.refreshFailures || [];
 				return out;
 			});
 		});
@@ -5968,7 +6464,7 @@ return view.extend({
 		var targetCanon = canonicalizeMac(row && row.mac);
 		var targetIp = String(row && row.ip || '').trim();
 		var targetSavedIp = String(row && row.savedIp || '').trim();
-		var selfIp = String(this.currentSelfIp || '').trim();
+		var selfAddresses = String(this.currentSelfIp || '').trim();
 		var staticHosts = Array.isArray(this.currentStaticHosts) ? this.currentStaticHosts : [];
 		var conflict = null;
 
@@ -5980,7 +6476,7 @@ return view.extend({
 			return 'IPv4-адрес не должен быть пустым.';
 		if (!isValidIpv4Address(nextIp))
 			return 'Укажите корректный IPv4-адрес.';
-		if (selfIp && nextIp === selfIp)
+		if (isLocalRouterAddress(nextIp, selfAddresses))
 			return 'Нельзя закрепить IP-адрес самого роутера.';
 
 		staticHosts.some(function(item) {
@@ -6315,6 +6811,75 @@ return view.extend({
 			uci.unset(config, sid, option);
 	},
 
+	collectRepeaterCredentialOps: function() {
+		var activeKeys = Object.create(null);
+		var ops = [];
+
+		this.deduplicateRepeaterNodes(this.currentMeshNodes || []).forEach(function(node) {
+			var key = canonicalizeMac(node && (node.meshKey || node.meshMac));
+			var meshMac = String(node && node.meshMac || key || '').trim().toLowerCase();
+			var ip = String(node && node.ip || '').trim();
+			var password;
+
+			if (key)
+				activeKeys[key] = true;
+			if (!node || !node.passwordEdited || (!key && !meshMac && !ip))
+				return;
+
+			password = String(node.password || '');
+			ops.push({
+				action: password ? 'set' : 'clear',
+				key: key,
+				meshMac: meshMac,
+				ip: ip,
+				password: password
+			});
+		});
+
+		Object.keys(this.removedRepeaterKeys || {}).forEach(function(itemKey) {
+			var item = this.removedRepeaterKeys[itemKey] || {};
+			var key = canonicalizeMac(item.key || itemKey);
+			var meshMac = String(item.meshMac || item.mesh_mac || item.mac || item.key || itemKey || '').trim().toLowerCase();
+			var ip = String(item.ip || '').trim();
+
+			if ((key && activeKeys[key]) || (!key && !meshMac && !ip))
+				return;
+
+			ops.push({
+				action: 'clear',
+				key: key,
+				meshMac: meshMac,
+				ip: ip,
+				password: ''
+			});
+		}, this);
+
+		return ops;
+	},
+
+	applyRepeaterCredentialOps: function(ops) {
+		return (ops || []).reduce(function(chain, op) {
+			return chain.then(function() {
+				var params = [
+					String(op.action || 'clear'),
+					String(op.key || ''),
+					String(op.meshMac || ''),
+					String(op.ip || '')
+				];
+
+				if (op.action === 'set')
+					params.push(String(op.password || ''));
+
+				return callExec(CREDENTIALS_HELPER_PATH, params).then(function(result) {
+					var parsed = parseJsonSafe(execStdout(result));
+
+					if (!parsed || parsed.ok !== true)
+						throw new Error('repeater_credentials_' + String(parsed && parsed.error || 'save_failed'));
+				});
+			});
+		}, Promise.resolve());
+	},
+
 	stageRepeaterChangesToUci: function() {
 		var self = this;
 		var rows = this.repeaterConfigRows(this.currentMeshNodes || []);
@@ -6322,6 +6887,7 @@ return view.extend({
 		var usedIgnoredSections = Object.create(null);
 		var activeRepeaterKeys = Object.create(null);
 		var activeRepeaterIps = Object.create(null);
+		var credentialRevision = String(Date.now());
 		var existingSections = uci.sections('network_devices', 'mesh_node').map(function(section) {
 			return section['.name'];
 		});
@@ -6342,13 +6908,13 @@ return view.extend({
 			self.setUciStringOrUnset('network_devices', sid, 'username', row.username);
 			self.setUciStringOrUnset('network_devices', sid, 'api', row.api);
 			self.setUciStringOrUnset('network_devices', sid, 'scheme', row.scheme);
+			uci.unset('network_devices', sid, 'password');
 
 			if (passwordValue.indexOf('value:') === 0) {
 				passwordValue = passwordValue.slice(6);
-				if (passwordValue)
-					uci.set('network_devices', sid, 'password', passwordValue);
-				else
-					uci.unset('network_devices', sid, 'password');
+				uci.set('network_devices', sid, 'credential_present', passwordValue ? '1' : '0');
+				uci.set('network_devices', sid, 'credential_length', String(passwordValue.length));
+				uci.set('network_devices', sid, 'credential_revision', credentialRevision);
 			}
 		});
 
@@ -6515,6 +7081,7 @@ return view.extend({
 		var pending;
 		var hasRouteChanges;
 		var hasRepeaterChanges;
+		var credentialOps;
 		var summary;
 
 		this.ensurePendingState();
@@ -6526,6 +7093,7 @@ return view.extend({
 		pending = this.pendingLocal;
 		hasRouteChanges = this.hasPendingRouteChanges(pending);
 		hasRepeaterChanges = this.hasRepeaterConfigChanged();
+		credentialOps = hasRepeaterChanges ? this.collectRepeaterCredentialOps() : [];
 		summary = 'delete=' + Object.keys(pending.delete || {}).length +
 			', rename=' + Object.keys(pending.rename || {}).length +
 			', priority=' + Object.keys(pending.priority || {}).length +
@@ -6537,6 +7105,8 @@ return view.extend({
 		return this.ensureConfigsLoaded(hasRouteChanges).then(function() {
 			self.stagePendingChangesToUci(pending);
 			return uci.save();
+		}).then(function() {
+			return self.applyRepeaterCredentialOps(credentialOps);
 		}).then(L.bind(ui.changes.init, ui.changes)).then(function() {
 			self.promoteLocalPendingToSaved();
 			if (hasRepeaterChanges) {
@@ -6564,8 +7134,29 @@ return view.extend({
 		return Promise.resolve(this.handleSave(ev)).then(function() {
 			return ui.changes.apply(mode === '0');
 		}).then(function() {
-			if (hadRepeaterChanges)
+			if (!hadRepeaterChanges)
+				return null;
+
+			return L.resolveDefault(callExec(CREDENTIALS_HELPER_PATH, [ 'prune' ]), { stdout: '{"ok":false}' }).then(function() {
 				return self.refreshMeshProbeState('Репитеры применены.');
+			});
+		});
+	},
+
+	refreshMeshProbeCache: function() {
+		var self = this;
+		var cachedProbe = this.currentMeshProbeOut || '{"probes":[]}';
+
+		return L.resolveDefault(
+			callExec(MESH_HELPER_PATH, [ 'probe' ]),
+			this.makeExecResult(cachedProbe)
+		).then(function(res) {
+			var probeOut = execStdout(res);
+
+			if (probeOut)
+				self.currentMeshProbeOut = probeOut;
+
+			return self.currentMeshProbeOut;
 		});
 	},
 
@@ -6575,8 +7166,7 @@ return view.extend({
 		if (!this.meshInnerWrap)
 			return Promise.resolve();
 
-		return callExec(MESH_HELPER_PATH, [ 'probe' ]).then(function(res) {
-			self.currentMeshProbeOut = execStdout(res);
+		return this.refreshMeshProbeCache().then(function() {
 			return self.refreshDataLite();
 		}).then(function(freshData) {
 			self.applyFreshState(
@@ -6602,6 +7192,10 @@ return view.extend({
 		this.currentMeshProbeOut = execStdout(freshData[10]);
 		this.currentLuciCandidatesOut = execStdout(freshData[11]);
 		this.currentAsicDiscoveryOut = execStdout(freshData[19]);
+		if (+freshData.tailscaleFetchedAt > 0) {
+			this.currentTailscaleStatusOut = execStdout(freshData[17]) || this.currentTailscaleStatusOut || '{}';
+			this.tailscaleStatusFetchedAt = +freshData.tailscaleFetchedAt;
+		}
 		this.currentSelfIp = nextState.selfIp || this.currentSelfIp || '';
 		this.currentRows = nextState.rows;
 		this.currentStaticHosts = nextState.staticHosts || [];
@@ -6998,7 +7592,7 @@ return view.extend({
 
 	buildRepeaterCandidates: function() {
 		var self = this;
-		var selfIp = String(this.currentSelfIp || '').trim();
+		var selfAddresses = String(this.currentSelfIp || '').trim();
 		var seen = Object.create(null);
 		var candidates = [];
 
@@ -7013,7 +7607,7 @@ return view.extend({
 				return;
 			if (!hasRepeaterCandidatePresence(row))
 				return;
-			if (selfIp && ip === selfIp)
+			if (isLocalRouterAddress(ip, selfAddresses))
 				return;
 
 			value = self.repeaterCandidateValue(ip, key);
@@ -7281,6 +7875,14 @@ return view.extend({
 			apiLabel = 'TP-Link HTTP';
 
 		if (node && node.authOk) {
+			if (topologyStatus === 'available_proxy_inferred') {
+				lines.push(E('div', '\u2713 Авторизован' + (apiLabel ? ' (' + apiLabel + ')' : '') + ' | Wi-Fi клиентов: ' + (+node.clientCount || 0)));
+				lines.push(E('div', { 'style': detailStyle }, 'Топология определена через вышестоящую точку доступа'));
+				lines.push(E('div', { 'style': warnStyle }, 'Веб-интерфейс репитера отдаёт демо-таблицу клиентов'));
+				lines.push(this.renderRepeaterCredentialStatus(node));
+				return E('div', lines);
+			}
+
 			if (hasCapabilityStatus && (topologyStatus === 'unavailable_demo_data' || dataTrust === 'demo' || dataWarning === 'tplink_demo_data')) {
 				lines.push(E('div', '\u2713 Авторизован' + (apiLabel ? ' (' + apiLabel + ')' : '')));
 				lines.push(E('div', { 'style': warnStyle }, 'Топология недоступна: прошивка отдаёт демо-таблицу клиентов'));
@@ -7575,6 +8177,9 @@ return view.extend({
 			if (document.hidden)
 				return;
 
+			if (!self.claimBackgroundPollingLease())
+				return;
+
 			if (self.liveSpeedPollRunning)
 				return;
 
@@ -7582,7 +8187,7 @@ return view.extend({
 
 			return Promise.all([
 				L.resolveDefault(callBlockUsersGetUsers(), []),
-				L.resolveDefault(callExec('/bin/sh', [ '-c', '/usr/sbin/tailscale status --json 2>/dev/null || true' ]), { stdout: '{}' })
+				self.refreshTailscaleStatusIfDue()
 			]).then(function(results) {
 				var tailscaleTraffic = collectTailscaleTrafficRows(results[1], self.tailscaleTrafficSnapshot);
 				var trafficMaps;
@@ -7592,17 +8197,10 @@ return view.extend({
 
 				self.currentRows = applyTrafficRows(self.currentRows || [], trafficMaps);
 				self.patchRenderedTrafficCells(false);
-			}).catch(function(err) {
-				var text = String(err || 'unknown');
-				if (self.lastLiveSpeedPollError !== text) {
-					self.lastLiveSpeedPollError = text;
-					self.recordDebugEvent('WARN', 'traffic', 'live speed poll failed: ' + text);
-				}
 			}).then(function() {
-				if (self.lastLiveSpeedPollError) {
-					self.recordDebugEvent('INFO', 'traffic', 'live speed poll recovered');
-					self.lastLiveSpeedPollError = '';
-				}
+				recordPollRecovery(self, 'lastLiveSpeedPollError', 'traffic', 'live speed poll recovered');
+			}, function(err) {
+				recordPollFailure(self, 'lastLiveSpeedPollError', 'traffic', 'live speed poll failed', err);
 			}).then(function() {
 				self.liveSpeedPollRunning = false;
 			});
@@ -7620,27 +8218,37 @@ return view.extend({
 		var self = this;
 
 		poll.add(function() {
+			var now = Date.now();
+
 			if (document.hidden)
+				return;
+
+			if (!self.claimBackgroundPollingLease())
 				return;
 
 			if (self.topologyPollRunning)
 				return;
 
+			if (+self.nextTopologyPollAt > now)
+				return;
+
 			self.topologyPollRunning = true;
 
-			return self.refreshDataLite().then(function(freshData) {
+			return self.refreshMeshProbeCache().then(function() {
+				return self.refreshDataLite();
+			}).then(function(freshData) {
 				self.applyFreshState(freshData, null, self.deviceWrap, self.meshInnerWrap, self.infoWrap);
-			}).catch(function(err) {
-				var text = String(err || 'unknown');
-				if (self.lastTopologyPollError !== text) {
-					self.lastTopologyPollError = text;
-					self.recordDebugEvent('WARN', 'topology', 'topology poll failed: ' + text);
-				}
 			}).then(function() {
-				if (self.lastTopologyPollError) {
-					self.recordDebugEvent('INFO', 'topology', 'topology poll recovered');
-					self.lastTopologyPollError = '';
-				}
+				self.topologyPollFailureCount = 0;
+				self.nextTopologyPollAt = 0;
+				recordPollRecovery(self, 'lastTopologyPollError', 'topology', 'topology poll recovered');
+			}, function(err) {
+				var backoff;
+
+				self.topologyPollFailureCount = (+self.topologyPollFailureCount || 0) + 1;
+				backoff = topologyPollBackoffSeconds(self.topologyPollFailureCount, Math.random());
+				self.nextTopologyPollAt = Date.now() + backoff * 1000;
+				recordPollFailure(self, 'lastTopologyPollError', 'topology', 'topology poll failed', err);
 			}).then(function() {
 				self.topologyPollRunning = false;
 			});
@@ -7653,12 +8261,15 @@ return view.extend({
 			if (document.hidden)
 				return;
 
+			if (!self.claimBackgroundPollingLease())
+				return;
+
 			if (self.historyPollRunning)
 				return;
 
 			self.historyPollRunning = true;
 
-			return L.resolveDefault(callExec(TRAFFIC_HISTORY_HELPER_PATH, [ 'stats' ]), { stdout: '{}' }).then(function(result) {
+			return L.resolveDefault(callStatus('traffic-stats'), { stdout: '{}' }).then(function(result) {
 				var historyState = parseTrafficHistoryData(result);
 
 				if (!historyState.available)
@@ -7667,17 +8278,10 @@ return view.extend({
 				self.currentRows = applyTrafficHistoryRows(self.currentRows || [], historyState);
 				self.currentHistoryState = historyState;
 				self.patchRenderedTrafficCells(true);
-			}).catch(function(err) {
-				var text = String(err || 'unknown');
-				if (self.lastHistoryPollError !== text) {
-					self.lastHistoryPollError = text;
-					self.recordDebugEvent('WARN', 'traffic', 'history poll failed: ' + text);
-				}
 			}).then(function() {
-				if (self.lastHistoryPollError) {
-					self.recordDebugEvent('INFO', 'traffic', 'history poll recovered');
-					self.lastHistoryPollError = '';
-				}
+				recordPollRecovery(self, 'lastHistoryPollError', 'traffic', 'history poll recovered');
+			}, function(err) {
+				recordPollFailure(self, 'lastHistoryPollError', 'traffic', 'history poll failed', err);
 			}).then(function() {
 				self.historyPollRunning = false;
 			});
@@ -7793,6 +8397,10 @@ return view.extend({
 		this.currentMeshProbeOut = execStdout(data[10]);
 		this.currentLuciCandidatesOut = execStdout(data[11]);
 		this.currentAsicDiscoveryOut = execStdout(data[19]);
+		this.currentTailscaleStatusOut = execStdout(data[17]) || '{}';
+		this.tailscaleStatusFetchedAt = Date.now();
+		this.backgroundPollOwnerId = this.backgroundPollOwnerId || makeBackgroundPollOwnerId();
+		this.installBackgroundPollingLeaseLifecycle();
 		this.currentMeshNodes = state.meshNodes.length ? state.meshNodes : fallbackMeshNodesFromRows(
 			state.rows,
 			buildMeshSavedMaps(parseMeshProbeData(data[10]), execStdout(data[13])),

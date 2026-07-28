@@ -3,45 +3,93 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import io
-import sys
 import tarfile
 import time
 from pathlib import Path
 
 from export_sdk_package import main as export_sdk_package
+from file_map import REPO_ROOT, RUNTIME_FILES, SDK_DIR, normalized_bytes
+from release_manifest import (
+    CONTROL_LIST_FILE,
+    FILES_LIST_FILE,
+    MANIFEST_FILE,
+    load_revision,
+    verify_release,
+)
 
 
 PACKAGE = "luci-status-network-devices"
-DEFAULT_VERSION = "1.0.4-r34"
-REPO_ROOT = Path(__file__).resolve().parents[1]
 DIST = REPO_ROOT / "dist"
-SDK_DIR = REPO_ROOT / "sdk" / "luci-status-network-devices"
-TEXT_SUFFIXES = {".js", ".json", ".sh", ".po", ".lua", ".init", ".svg"}
-EXECUTABLE_SUFFIXES = {".sh", ".init"}
 
 POSTINST = """#!/bin/sh
 [ -n "$IPKG_INSTROOT" ] && exit 0
 
 OPTIONAL_DEPS_LOG="/tmp/network_devices_optional_deps.log"
 CONFIG_FILE="/etc/config/network_devices"
+VAULT_FILE="/etc/config/network_devices_credentials"
 CONFIG_PRESERVE="/etc/config/network_devices-opkg.preserve"
+UPGRADE_STATE_DIR="/tmp/network-devices-opkg-upgrade"
 
 mkdir -p /usr/libexec/network-devices
 mkdir -p /etc/config
 
-if ! grep -q "config device_hint" "$CONFIG_FILE" 2>/dev/null; then
-	for candidate in "$CONFIG_PRESERVE" /etc/config/network_devices-opkg.backup /etc/config/network_devices.bak-*; do
+restore_config() {
+	local target="$1"
+	shift
+	local candidate tmp
+
+	grep -Eq '^[[:space:]]*config[[:space:]]+' "$target" 2>/dev/null && return 0
+	for candidate in "$@"; do
 		[ -f "$candidate" ] || continue
-		grep -q "config device_hint" "$candidate" 2>/dev/null || continue
-		cp "$candidate" "$CONFIG_FILE"
-		logger -t network-devices "restored network_devices config from $candidate"
-		break
+		grep -Eq '^[[:space:]]*config[[:space:]]+' "$candidate" 2>/dev/null || continue
+		tmp="${target}.restore.$$"
+		cp "$candidate" "$tmp" || return 1
+		chown root:root "$tmp" 2>/dev/null || true
+		chmod 600 "$tmp" || return 1
+		mv -f "$tmp" "$target" || return 1
+		logger -t network-devices "restored $(basename "$target") from upgrade backup"
+		return 0
 	done
-fi
+	return 0
+}
+
+restore_vault() {
+	local target="$1"
+	local candidate="$2"
+	local tmp
+
+	[ -s "$target" ] && return 0
+	[ -s "$candidate" ] || return 0
+	tmp="${target}.restore.$$"
+	cp "$candidate" "$tmp" || return 1
+	chown root:root "$tmp" 2>/dev/null || true
+	chmod 600 "$tmp" || return 1
+	mv -f "$tmp" "$target" || return 1
+	logger -t network-devices "restored repeater credential vault from upgrade backup"
+}
+
+umask 077
+restore_config "$CONFIG_FILE" \
+	"$UPGRADE_STATE_DIR/network_devices" \
+	"$CONFIG_PRESERVE" \
+	/etc/config/network_devices-opkg.backup \
+	/etc/config/network_devices.bak-* || {
+	logger -t network-devices "failed to restore network_devices configuration"
+	exit 1
+}
+restore_vault "$VAULT_FILE" "$UPGRADE_STATE_DIR/network_devices_credentials" || {
+	logger -t network-devices "failed to restore repeater credential vault"
+	exit 1
+}
 
 [ -f "$CONFIG_FILE" ] || touch "$CONFIG_FILE"
+chown root:root "$CONFIG_FILE" 2>/dev/null || true
+chmod 600 "$CONFIG_FILE" || exit 1
+[ ! -f "$VAULT_FILE" ] || {
+	chown root:root "$VAULT_FILE" 2>/dev/null || true
+	chmod 600 "$VAULT_FILE" || exit 1
+}
 
 cleanup_obsolete_via_labels() {
 	local sid label label_key keep mesh_sid mesh_name removed
@@ -90,7 +138,7 @@ install_traffic_history_cron() {
 	cat "$tmp" > /etc/crontabs/root 2>/dev/null || true
 	rm -f "$tmp"
 
-	echo '*/10 * * * * /usr/libexec/network-devices/traffic_history.sh sample >/dev/null 2>&1 # luci-status-network-devices traffic history' >> /etc/crontabs/root
+	echo '* * * * * /usr/libexec/network-devices/traffic_history.sh sample >/dev/null 2>&1 # luci-status-network-devices traffic history' >> /etc/crontabs/root
 }
 
 cleanup_obsolete_via_labels
@@ -103,10 +151,34 @@ chmod 755 /usr/libexec/network-devices/traffic_history.sh 2>/dev/null || true
 chmod 755 /usr/libexec/network-devices/access_control.sh 2>/dev/null || true
 chmod 755 /usr/libexec/network-devices/debug_log.sh 2>/dev/null || true
 chmod 755 /usr/libexec/network-devices/asic_discovery.sh 2>/dev/null || true
+chmod 755 /usr/libexec/network-devices/status.sh 2>/dev/null || true
+chmod 755 /usr/libexec/network-devices/context.sh 2>/dev/null || true
+chmod 755 /usr/libexec/network-devices/credentials.sh 2>/dev/null || true
+chmod 755 /usr/libexec/network-devices/release.sh 2>/dev/null || true
 chmod 755 /etc/init.d/network_devices_priority_sync 2>/dev/null || true
+/usr/libexec/network-devices/credentials.sh migrate >/dev/null 2>&1 || {
+	logger -t network-devices "repeater credential migration failed"
+	exit 1
+}
+chown root:root "$CONFIG_FILE" 2>/dev/null || true
+chmod 600 "$CONFIG_FILE" || {
+	logger -t network-devices "failed to secure network_devices configuration"
+	exit 1
+}
+[ ! -f "$VAULT_FILE" ] || {
+	chown root:root "$VAULT_FILE" 2>/dev/null || true
+	chmod 600 "$VAULT_FILE" || {
+		logger -t network-devices "failed to secure repeater credential vault"
+		exit 1
+	}
+}
+rm -rf "$UPGRADE_STATE_DIR" 2>/dev/null || true
+rm -f "$CONFIG_PRESERVE" /etc/config/network_devices-opkg.backup 2>/dev/null || true
 
 install_traffic_history_cron
 mkdir -p /tmp/lib/network-devices-history/buckets
+/usr/libexec/network-devices/traffic_history.sh sample >/dev/null 2>&1 || \
+	logger -t network-devices "initial traffic history sample deferred to cron"
 
 rm -f /tmp/luci-indexcache
 rm -rf /tmp/luci-modulecache 2>/dev/null || true
@@ -132,6 +204,12 @@ exit 0
 PRERM = """#!/bin/sh
 [ -n "$IPKG_INSTROOT" ] && exit 0
 
+case "${1:-}" in
+	upgrade|failed-upgrade|abort-upgrade)
+		exit 0
+	;;
+esac
+
 if [ -x /usr/libexec/network-devices/priority_device.sh ]; then
 	/usr/libexec/network-devices/priority_device.sh cleanup >/dev/null 2>&1 || true
 fi
@@ -146,6 +224,12 @@ exit 0
 
 POSTRM = """#!/bin/sh
 [ -n "$IPKG_INSTROOT" ] && exit 0
+
+case "${1:-}" in
+	upgrade|failed-upgrade|abort-upgrade)
+		exit 0
+	;;
+esac
 
 remove_traffic_history_cron() {
 	local tmp
@@ -230,9 +314,72 @@ cleanup_zeroblock_priority_runtime() {
 	fi
 }
 
+cleanup_debug_log_storage() {
+	local selected
+
+	selected="$(cat /tmp/network-devices-debug.path 2>/dev/null || true)"
+	case "$selected" in
+		/mnt/*/router-logs/network-devices-debug|/media/*/router-logs/network-devices-debug|/mnt/ROUTER-LOGS/network-devices-debug|/tmp/network-devices-debug)
+			rm -rf "$selected" 2>/dev/null || true
+		;;
+	esac
+	rm -f /tmp/network-devices-debug.path /tmp/network-devices-debug-migrate.lock 2>/dev/null || true
+}
+
+stop_runtime_workers() {
+	local cmdline pid command
+
+	for cmdline in /proc/[0-9]*/cmdline; do
+		pid="${cmdline#/proc/}"
+		pid="${pid%/cmdline}"
+		[ "$pid" != "$$" ] || continue
+		command="$(cat "$cmdline" 2>/dev/null | tr '\\000' ' ' || true)"
+		case "$command" in
+			*"/usr/libexec/network-devices/"*)
+				kill -TERM "$pid" 2>/dev/null || true
+			;;
+		esac
+	done
+
+	sleep 1
+
+	for cmdline in /proc/[0-9]*/cmdline; do
+		pid="${cmdline#/proc/}"
+		pid="${pid%/cmdline}"
+		[ "$pid" != "$$" ] || continue
+		command="$(cat "$cmdline" 2>/dev/null | tr '\\000' ' ' || true)"
+		case "$command" in
+			*"/usr/libexec/network-devices/"*)
+				kill -KILL "$pid" 2>/dev/null || true
+			;;
+		esac
+	done
+}
+
+cleanup_runtime_state() {
+	rm -rf \
+		/tmp/network_devices_asic \
+		/tmp/network_devices_discovery \
+		/tmp/network_devices_mesh \
+		/tmp/lib/network-devices-history \
+		/tmp/lock/network-devices-traffic-history \
+		/tmp/network-devices-debug \
+		/tmp/network-devices-asic.* \
+		2>/dev/null || true
+	rm -f \
+		/tmp/network_devices_optional_deps.log \
+		/tmp/network_devices_cron.* \
+		/tmp/network_devices_cron_rm.* \
+		/tmp/network-devices-debug.path \
+		/tmp/network-devices-debug-migrate.lock \
+		2>/dev/null || true
+}
+
+stop_runtime_workers
 remove_traffic_history_cron
 restore_priority_state_fallback
 cleanup_zeroblock_priority_runtime
+cleanup_debug_log_storage
 
 rm -rf /usr/libexec/network-devices 2>/dev/null || true
 rm -f /etc/init.d/network_devices_priority_sync /etc/rc.d/*network_devices_priority_sync 2>/dev/null || true
@@ -240,13 +387,15 @@ rm -f /www/luci-static/resources/view/status/network_devices.js 2>/dev/null || t
 rm -f /www/luci-static/resources/icons/tailscale.svg 2>/dev/null || true
 rm -f /usr/share/luci/menu.d/luci-status-network-devices.json 2>/dev/null || true
 rm -f /usr/share/rpcd/acl.d/luci-status-network-devices.json /usr/share/rpcd/acl.d/luci-status-network-devices.acl.json 2>/dev/null || true
+rm -rf /usr/share/network-devices 2>/dev/null || true
 rm -f /usr/lib/lua/luci/i18n/network-devices.ru.lmo 2>/dev/null || true
-rm -f /etc/config/network_devices /etc/config/network_devices-opkg.preserve /etc/config/network_devices-opkg.backup /etc/config/network_devices.bak-* 2>/dev/null || true
+rm -f /etc/config/network_devices /etc/config/network_devices_credentials /etc/config/network_devices-opkg.preserve /etc/config/network_devices-opkg.backup /etc/config/network_devices.bak-* 2>/dev/null || true
+rm -rf /tmp/network-devices-opkg-upgrade 2>/dev/null || true
 
-rm -f /tmp/network_devices_optional_deps.log 2>/dev/null || true
-rm -rf /tmp/network_devices_mesh /tmp/lib/network-devices-history /tmp/network-devices-debug 2>/dev/null || true
+cleanup_runtime_state
 rm -rf /mnt/ROUTER-LOGS/network-devices-history /mnt/ROUTER-LOGS/network-devices-debug 2>/dev/null || true
 rm -rf /mnt/OPKG/network-devices-history /mnt/OPKG/network-devices-debug 2>/dev/null || true
+rm -rf /mnt/OPKG/router-logs/network-devices-debug 2>/dev/null || true
 
 rm -f /tmp/luci-indexcache 2>/dev/null || true
 rm -rf /tmp/luci-modulecache 2>/dev/null || true
@@ -264,15 +413,34 @@ PREINST = """#!/bin/sh
 
 mkdir -p /etc/config
 CONFIG_FILE="/etc/config/network_devices"
-CONFIG_PRESERVE="/etc/config/network_devices-opkg.preserve"
+VAULT_FILE="/etc/config/network_devices_credentials"
+UPGRADE_STATE_DIR="/tmp/network-devices-opkg-upgrade"
 
-if [ -s "$CONFIG_FILE" ] && grep -q "config device_hint" "$CONFIG_FILE" 2>/dev/null; then
-	cp "$CONFIG_FILE" "$CONFIG_PRESERVE" 2>/dev/null || true
-fi
+preserve_file() {
+	local source="$1"
+	local target="$2"
+	local tmp
+
+	[ -s "$source" ] || return 0
+	mkdir -p "$UPGRADE_STATE_DIR" || return 1
+	chmod 700 "$UPGRADE_STATE_DIR" || return 1
+	tmp="${target}.tmp.$$"
+	cp "$source" "$tmp" || return 1
+	chown root:root "$tmp" 2>/dev/null || true
+	chmod 600 "$tmp" || return 1
+	mv -f "$tmp" "$target" || return 1
+}
+
+umask 077
+preserve_file "$CONFIG_FILE" "$UPGRADE_STATE_DIR/network_devices" || exit 1
+preserve_file "$VAULT_FILE" "$UPGRADE_STATE_DIR/network_devices_credentials" || exit 1
 
 if [ ! -f "$CONFIG_FILE" ]; then
 	printf '# network devices settings\n' > "$CONFIG_FILE"
 fi
+chown root:root "$CONFIG_FILE" "$VAULT_FILE" 2>/dev/null || true
+chmod 600 "$CONFIG_FILE" 2>/dev/null || exit 1
+[ ! -f "$VAULT_FILE" ] || chmod 600 "$VAULT_FILE" 2>/dev/null || exit 1
 
 exit 0
 """
@@ -290,34 +458,8 @@ Description: LuCI device manager status page with routing, mesh and traffic help
 CONFFILES = ""
 
 
-def load_po2lmo():
-    search_roots = [
-        REPO_ROOT / "tmp" / "pydeps",
-        REPO_ROOT.parent / "tmp" / "pydeps",
-        REPO_ROOT.parent.parent / "tmp" / "pydeps",
-    ]
-
-    for local_pydeps in search_roots:
-        if local_pydeps.exists() and str(local_pydeps) not in sys.path:
-            sys.path.insert(0, str(local_pydeps))
-
-    spec = importlib.util.find_spec("po2lmo")
-    if spec is None:
-        raise SystemExit(
-            "Missing Python dependency 'po2lmo'. Install it with: python -m pip install po2lmo"
-        )
-
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
-
 def normalize_bytes(path: Path) -> bytes:
-    data = path.read_bytes()
-    if path.suffix.lower() in TEXT_SUFFIXES:
-        data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    return data
+    return normalized_bytes(path)
 
 
 def tarinfo_for(name: str, data: bytes, mode: int, mtime: int) -> tarfile.TarInfo:
@@ -356,44 +498,29 @@ def parent_dirs_for(target: str) -> list[str]:
     return dirs
 
 
-def compile_lmo(po_path: Path, lmo_path: Path) -> None:
-    po2lmo = load_po2lmo()
-    entries = po2lmo.parse_po_file(str(po_path))
-    lmo_path.parent.mkdir(parents=True, exist_ok=True)
-    po2lmo.write_lmo_file(entries, str(lmo_path))
-
-
-def build_data_files(staging_dir: Path) -> dict[str, Path]:
+def build_data_files() -> dict[str, tuple[Path, int]]:
     export_sdk_package()
+    verify_release()
 
-    po_path = SDK_DIR / "files" / "luci" / "i18n" / "network-devices.ru.po"
-    lmo_path = staging_dir / "usr" / "lib" / "lua" / "luci" / "i18n" / "network-devices.ru.lmo"
-    compile_lmo(po_path, lmo_path)
-
-    return {
-        "www/luci-static/resources/view/status/network_devices.js": SDK_DIR / "htdocs" / "luci-static" / "resources" / "view" / "status" / "network_devices.js",
-        "www/luci-static/resources/icons/tailscale.svg": SDK_DIR / "htdocs" / "luci-static" / "resources" / "icons" / "tailscale.svg",
-        "usr/libexec/network-devices/mesh_nodes.sh": SDK_DIR / "root" / "usr" / "libexec" / "network-devices" / "mesh_nodes.sh",
-        "usr/libexec/network-devices/rename_host.sh": SDK_DIR / "root" / "usr" / "libexec" / "network-devices" / "rename_host.sh",
-        "usr/libexec/network-devices/route_device.sh": SDK_DIR / "root" / "usr" / "libexec" / "network-devices" / "route_device.sh",
-        "usr/libexec/network-devices/priority_device.sh": SDK_DIR / "root" / "usr" / "libexec" / "network-devices" / "priority_device.sh",
-        "usr/libexec/network-devices/priority_zeroblock.lua": SDK_DIR / "root" / "usr" / "libexec" / "network-devices" / "priority_zeroblock.lua",
-        "usr/libexec/network-devices/traffic_history.sh": SDK_DIR / "root" / "usr" / "libexec" / "network-devices" / "traffic_history.sh",
-        "usr/libexec/network-devices/access_control.sh": SDK_DIR / "root" / "usr" / "libexec" / "network-devices" / "access_control.sh",
-        "usr/libexec/network-devices/debug_log.sh": SDK_DIR / "root" / "usr" / "libexec" / "network-devices" / "debug_log.sh",
-        "usr/libexec/network-devices/asic_discovery.sh": SDK_DIR / "root" / "usr" / "libexec" / "network-devices" / "asic_discovery.sh",
-        "etc/init.d/network_devices_priority_sync": SDK_DIR / "root" / "etc" / "init.d" / "network_devices_priority_sync",
-        "usr/share/luci/menu.d/luci-status-network-devices.json": SDK_DIR / "root" / "usr" / "share" / "luci" / "menu.d" / "luci-status-network-devices.json",
-        "usr/share/rpcd/acl.d/luci-status-network-devices.json": SDK_DIR / "root" / "usr" / "share" / "rpcd" / "acl.d" / "luci-status-network-devices.json",
-        "usr/lib/lua/luci/i18n/network-devices.ru.lmo": lmo_path,
+    files = {
+        runtime_file.target: (runtime_file.sdk_path, runtime_file.mode)
+        for runtime_file in RUNTIME_FILES
     }
+    files.update(
+        {
+            "usr/share/network-devices/release.json": (MANIFEST_FILE, 0o644),
+            "usr/share/network-devices/release.files.sha256": (FILES_LIST_FILE, 0o644),
+            "usr/share/network-devices/release.control.sha256": (CONTROL_LIST_FILE, 0o644),
+        }
+    )
+    return files
 
 
-def build_data_tar(files: dict[str, Path], mtime: int) -> bytes:
+def build_data_tar(files: dict[str, tuple[Path, int]], mtime: int) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.GNU_FORMAT) as tf:
         seen_dirs: set[str] = set()
-        for target, source in files.items():
+        for target, (source, mode) in files.items():
             if not source.exists():
                 raise SystemExit(f"Missing source file: {source}")
             for dirname in parent_dirs_for(target):
@@ -401,7 +528,6 @@ def build_data_tar(files: dict[str, Path], mtime: int) -> bytes:
                     tf.addfile(dirinfo_for(dirname, 0o755, mtime))
                     seen_dirs.add(dirname)
             data = normalize_bytes(source)
-            mode = 0o755 if source.suffix.lower() in EXECUTABLE_SUFFIXES or target.startswith("etc/init.d/") else 0o644
             tf.addfile(tarinfo_for(target, data, mode, mtime), io.BytesIO(data))
     return buf.getvalue()
 
@@ -445,22 +571,25 @@ def sha256_file(path: Path) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build luci-status-network-devices .ipk from SDK layout")
-    parser.add_argument("--version", default=DEFAULT_VERSION)
+    parser.add_argument("--version", help="must match release/revision.json; retained for explicit CI checks")
     parser.add_argument("--out-dir", default=str(DIST))
     args = parser.parse_args()
+    release_version = load_revision()["version"]
+    if args.version is not None and args.version != release_version:
+        raise SystemExit(
+            f"Requested version {args.version} does not match canonical revision {release_version}; "
+            "edit release/revision.json and regenerate the manifest"
+        )
 
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    staging_dir = REPO_ROOT / "tmp" / "ipk_build"
-    staging_dir.mkdir(parents=True, exist_ok=True)
-
     mtime = int(time.time())
-    files = build_data_files(staging_dir)
-    control_tar = build_control_tar(args.version, mtime)
+    files = build_data_files()
+    control_tar = build_control_tar(release_version, mtime)
     data_tar = build_data_tar(files, mtime)
 
-    ipk_path = out_dir / f"{PACKAGE}_{args.version}_all.ipk"
+    ipk_path = out_dir / f"{PACKAGE}_{release_version}_all.ipk"
     build_outer_ipk(
         ipk_path,
         [

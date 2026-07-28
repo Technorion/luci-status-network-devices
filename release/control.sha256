@@ -1,0 +1,4 @@
+5bc4b71b8ca022fc4a1d45791bec6cda45d40dcc609b715d815b042545292f6f  /usr/lib/opkg/info/luci-status-network-devices.postinst
+5ed2d0e1a2129e7f3a56d3c59124c9108c3cc44e1bdb533041c9190d551a4022  /usr/lib/opkg/info/luci-status-network-devices.postrm
+e32b151018d225b9b0b9865038c875e373467df01f983cfb4899c2d45ba9e885  /usr/lib/opkg/info/luci-status-network-devices.preinst
+68c60dc3803fa375bca03bc9dbaa55dde07172dedb3d2bd6c7b4494ad0f1c38c  /usr/lib/opkg/info/luci-status-network-devices.prerm

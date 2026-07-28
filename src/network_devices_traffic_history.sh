@@ -1,18 +1,26 @@
 #!/bin/sh
 
-set -e
+set -eu
 
-USB_BASE="/mnt/ROUTER-LOGS/network-devices-history"
-TMP_BASE="/tmp/lib/network-devices-history"
-BUCKET_SECONDS=60
+USB_BASE="${NETWORK_DEVICES_HISTORY_USB_BASE:-/mnt/ROUTER-LOGS/network-devices-history}"
+TMP_BASE="${NETWORK_DEVICES_HISTORY_BASE:-/tmp/lib/network-devices-history}"
+LOCK_DIR="${NETWORK_DEVICES_TRAFFIC_LOCK_DIR:-/tmp/lock/network-devices-traffic-history}"
+SOURCE_FILE="${NETWORK_DEVICES_TRAFFIC_SOURCE_FILE:-}"
+NOW_OVERRIDE="${NETWORK_DEVICES_TRAFFIC_NOW:-}"
+BUCKET_SECONDS=300
 RETENTION_SECONDS=691200
-MIN_SAMPLE_GAP=2
-STATE_VERSION=2
+MIN_SAMPLE_GAP=30
+LOCK_STALE_SECONDS=300
+STATE_VERSION=3
+LOCK_HELD=0
 
 choose_state_dir() {
 	local dir=""
 
-	if [ -d /mnt/ROUTER-LOGS ] && mkdir -p "$USB_BASE" 2>/dev/null; then
+	if [ -n "${NETWORK_DEVICES_HISTORY_BASE:-}" ]; then
+		mkdir -p "$TMP_BASE"
+		dir="$TMP_BASE"
+	elif [ -d /mnt/ROUTER-LOGS ] && mkdir -p "$USB_BASE" 2>/dev/null; then
 		dir="$USB_BASE"
 	else
 		mkdir -p "$TMP_BASE"
@@ -44,9 +52,23 @@ state_version_file() {
 	printf '%s/schema_version\n' "$dir"
 }
 
+stats_cache_file() {
+	local dir="$1"
+	printf '%s/stats.json\n' "$dir"
+}
+
+write_atomic_line() {
+	local value="$1"
+	local path="$2"
+	local tmp="${path}.new.$$"
+
+	printf '%s\n' "$value" > "$tmp"
+	mv "$tmp" "$path"
+}
+
 ensure_state_version() {
 	local dir="$1"
-	local version_path current_version stamp backup suffix
+	local version_path current_version
 
 	version_path="$(state_version_file "$dir")"
 	current_version="$(cat "$version_path" 2>/dev/null || true)"
@@ -56,32 +78,63 @@ ensure_state_version() {
 		return 0
 	fi
 
-	stamp="$(date +%Y%m%d%H%M%S 2>/dev/null || date +%s)"
-	backup="$dir/buckets.pre-delta-$stamp"
-	suffix=0
-	while [ -e "$backup" ]; do
-		suffix=$((suffix + 1))
-		backup="$dir/buckets.pre-delta-$stamp-$suffix"
-	done
-
-	if [ -d "$dir/buckets" ]; then
-		mv "$dir/buckets" "$backup" 2>/dev/null || true
-	fi
-
+	rm -rf "$dir/buckets"
 	mkdir -p "$dir/buckets"
-	rm -f "$(state_file "$dir")" "$(raw_sample_file "$dir")"
-	printf '%s\n' "$STATE_VERSION" > "$version_path"
+	rm -f "$(state_file "$dir")" "$(raw_sample_file "$dir")" "$(stats_cache_file "$dir")"
+	write_atomic_line "$STATE_VERSION" "$version_path"
+	logger -t network-devices "traffic history reset for real-counter schema ${STATE_VERSION}" 2>/dev/null || true
 }
 
 current_epoch() {
-	date +%s
+	if [ -n "$NOW_OVERRIDE" ]; then
+		printf '%s\n' "$NOW_OVERRIDE"
+	else
+		date +%s
+	fi
+}
+
+release_writer_lock() {
+	if [ "$LOCK_HELD" = "1" ]; then
+		rm -rf "$LOCK_DIR"
+		LOCK_HELD=0
+	fi
+}
+
+acquire_writer_lock() {
+	local now="$1"
+	local started=0
+
+	mkdir -p "$(dirname "$LOCK_DIR")"
+	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+		started="$(cat "$LOCK_DIR/started" 2>/dev/null || printf '0')"
+		case "$started" in
+			*[!0-9]*|'') started=0 ;;
+		esac
+
+		if [ "$started" -eq 0 ] || [ $((now - started)) -le "$LOCK_STALE_SECONDS" ]; then
+			return 1
+		fi
+
+		rm -rf "$LOCK_DIR"
+		mkdir "$LOCK_DIR" 2>/dev/null || return 1
+	fi
+
+	LOCK_HELD=1
+	printf '%s\n' "$$" > "$LOCK_DIR/pid"
+	printf '%s\n' "$now" > "$LOCK_DIR/started"
+	trap release_writer_lock EXIT HUP INT TERM
+	return 0
 }
 
 collect_current_tsv() {
 	local json_file
 
 	json_file="$(mktemp)"
-	ubus call luci.blockusers get_users > "$json_file" 2>/dev/null || : > "$json_file"
+	if [ -n "$SOURCE_FILE" ]; then
+		cp "$SOURCE_FILE" "$json_file"
+	else
+		ubus call luci.blockusers get_users > "$json_file" 2>/dev/null || : > "$json_file"
+	fi
 
 	lua - "$json_file" <<'LUA'
 local json_file = arg[1]
@@ -108,6 +161,7 @@ end
 local payload = json.parse(stdin) or {}
 local rows = type(payload.result) == "table" and payload.result or {}
 local acc = {}
+local device_ips = {}
 
 local function is_ipv4(ip)
 	return type(ip) == "string" and ip:match("^%d+%.%d+%.%d+%.%d+$") ~= nil
@@ -118,56 +172,53 @@ for _, row in ipairs(rows) do
 	local ip = tostring(row.ip or "")
 	local rx = tonumber(row.rx_bytes) or 0
 	local tx = tonumber(row.tx_bytes) or 0
-	local key
+	local device_key
+	local source_key
 
 	if mac ~= "" and mac ~= "00:00:00:00:00:00" then
-		key = "mac:" .. mac
+		device_key = "mac:" .. mac
 	elseif is_ipv4(ip) then
-		key = "ip:" .. ip
+		device_key = "ip:" .. ip
 	end
 
-	if key then
-		local item = acc[key]
-		if not item then
-			item = {
-				key = key,
-				mac = mac,
-				ip = is_ipv4(ip) and ip or "",
-				rx = 0,
-				tx = 0,
-				rx_speed = 0,
-				tx_speed = 0
-			}
-			acc[key] = item
+	if device_key then
+		source_key = device_key .. "|" .. ip
+		if is_ipv4(ip) then
+			device_ips[device_key] = ip
 		end
 
-		if item.ip == "" and is_ipv4(ip) then
-			item.ip = ip
+		local item = acc[source_key]
+		if not item then
+			item = {
+				source_key = source_key,
+				device_key = device_key,
+				mac = mac,
+				rx = 0,
+				tx = 0
+			}
+			acc[source_key] = item
 		end
 
 		item.rx = item.rx + rx
 		item.tx = item.tx + tx
-		item.rx_speed = item.rx_speed + (tonumber(row.rx_speed_bytes) or 0)
-		item.tx_speed = item.tx_speed + (tonumber(row.tx_speed_bytes) or 0)
 	end
 end
 
 local keys = {}
-for key in pairs(acc) do
-	keys[#keys + 1] = key
+for source_key in pairs(acc) do
+	keys[#keys + 1] = source_key
 end
 table.sort(keys)
 
-for _, key in ipairs(keys) do
-	local item = acc[key]
-	io.write(string.format("%s\t%s\t%s\t%.0f\t%.0f\t%.0f\t%.0f\n",
-		item.key,
+for _, source_key in ipairs(keys) do
+	local item = acc[source_key]
+	io.write(string.format("%s\t%s\t%s\t%s\t%.0f\t%.0f\n",
+		item.source_key,
+		item.device_key,
 		item.mac or "",
-		item.ip or "",
+		device_ips[item.device_key] or "",
 		item.rx or 0,
-		item.tx or 0,
-		item.rx_speed or 0,
-		item.tx_speed or 0
+		item.tx or 0
 	))
 end
 LUA
@@ -179,13 +230,11 @@ build_delta_tsv() {
 	local current_file="$1"
 	local previous_file="$2"
 	local delta_file="$3"
-	local elapsed="$4"
 
-	lua - "$current_file" "$previous_file" "$delta_file" "$elapsed" <<'LUA'
+	lua - "$current_file" "$previous_file" "$delta_file" <<'LUA'
 local current_file = arg[1]
 local previous_file = arg[2]
 local delta_file = arg[3]
-local elapsed = tonumber(arg[4]) or 0
 
 local function split_tsv(line)
 	local fields = {}
@@ -204,16 +253,15 @@ local function read_tsv(path)
 
 	for line in f:lines() do
 		local fields = split_tsv(line)
-		local key = fields[1] or ""
-		if key ~= "" then
-			rows[key] = {
-				key = key,
-				mac = fields[2] or "",
-				ip = fields[3] or "",
-				rx = tonumber(fields[4]) or 0,
-				tx = tonumber(fields[5]) or 0,
-				rx_speed = tonumber(fields[6]) or 0,
-				tx_speed = tonumber(fields[7]) or 0
+		local source_key = fields[1] or ""
+		if source_key ~= "" then
+			rows[source_key] = {
+				source_key = source_key,
+				device_key = fields[2] or "",
+				mac = fields[3] or "",
+				ip = fields[4] or "",
+				rx = tonumber(fields[5]) or 0,
+				tx = tonumber(fields[6]) or 0
 			}
 		end
 	end
@@ -222,71 +270,78 @@ local function read_tsv(path)
 	return rows
 end
 
-local function delta_for(current, previous, speed)
+local function delta_for(current, previous)
 	current = tonumber(current) or 0
 	previous = tonumber(previous)
-	speed = tonumber(speed) or 0
 
-	local raw_delta = previous and (current - previous) or nil
-	local speed_delta = 0
-
-	if elapsed > 0 and speed > 0 then
-		speed_delta = speed * elapsed
+	if previous == nil or current < previous then
+		return 0
 	end
 
-	if raw_delta and raw_delta >= 0 then
-		if speed_delta > 0 then
-			if raw_delta == 0 or raw_delta < speed_delta * 0.35 or raw_delta > speed_delta * 3 then
-				return speed_delta
-			end
-		end
-		return raw_delta
-	end
-
-	if speed_delta > 0 then
-		return speed_delta
-	end
-
-	if previous then
-		return current
-	end
-
-	return 0
+	return current - previous
 end
 
 local current = read_tsv(current_file)
 local previous = read_tsv(previous_file)
 local keys = {}
+local deltas = {}
 
-for key in pairs(current) do
-	keys[#keys + 1] = key
+for source_key in pairs(current) do
+	keys[#keys + 1] = source_key
 end
 
 table.sort(keys)
+
+for _, source_key in ipairs(keys) do
+	local item = current[source_key]
+	local prev = previous[source_key]
+	local rx_delta = delta_for(item.rx, prev and prev.rx)
+	local tx_delta = delta_for(item.tx, prev and prev.tx)
+	local device_key = item.device_key
+
+	rx_delta = math.floor(rx_delta or 0)
+	tx_delta = math.floor(tx_delta or 0)
+
+	if device_key ~= "" and (rx_delta > 0 or tx_delta > 0) then
+		local delta = deltas[device_key]
+		if not delta then
+			delta = {
+				key = device_key,
+				mac = item.mac or "",
+				ip = item.ip or "",
+				rx = 0,
+				tx = 0
+			}
+			deltas[device_key] = delta
+		end
+		if delta.ip == "" and item.ip ~= "" then
+			delta.ip = item.ip
+		end
+		delta.rx = delta.rx + rx_delta
+		delta.tx = delta.tx + tx_delta
+	end
+end
+
+local device_keys = {}
+for device_key in pairs(deltas) do
+	device_keys[#device_keys + 1] = device_key
+end
+table.sort(device_keys)
 
 local out = io.open(delta_file, "w")
 if not out then
 	os.exit(1)
 end
 
-for _, key in ipairs(keys) do
-	local item = current[key]
-	local prev = previous[key]
-	local rx_delta = delta_for(item.rx, prev and prev.rx, item.rx_speed)
-	local tx_delta = delta_for(item.tx, prev and prev.tx, item.tx_speed)
-
-	rx_delta = math.floor(rx_delta or 0)
-	tx_delta = math.floor(tx_delta or 0)
-
-	if rx_delta > 0 or tx_delta > 0 then
-		out:write(string.format("%s\t%s\t%s\t%.0f\t%.0f\n",
-			item.key,
-			item.mac or "",
-			item.ip or "",
-			rx_delta,
-			tx_delta
-		))
-	end
+for _, device_key in ipairs(device_keys) do
+	local item = deltas[device_key]
+	out:write(string.format("%s\t%s\t%s\t%.0f\t%.0f\n",
+		item.key,
+		item.mac or "",
+		item.ip or "",
+		item.rx or 0,
+		item.tx or 0
+	))
 end
 
 out:close()
@@ -399,7 +454,7 @@ prune_buckets() {
 update_bucket() {
 	local dir="$1"
 	local now="$2"
-	local state_path current_file delta_file raw_path last_ts elapsed bucket_ts bucket_path
+	local state_path current_file delta_file raw_path last_ts bucket_ts bucket_path
 
 	state_path="$(state_file "$dir")"
 	raw_path="$(raw_sample_file "$dir")"
@@ -411,13 +466,13 @@ update_bucket() {
 		*[!0-9]*|'') last_ts=0 ;;
 	esac
 
-	if [ "$last_ts" -gt 0 ] && [ $((now - last_ts)) -lt "$MIN_SAMPLE_GAP" ]; then
-		return 0
+	if [ "$last_ts" -gt "$now" ]; then
+		last_ts=0
+		rm -f "$raw_path"
 	fi
 
-	elapsed=0
-	if [ "$last_ts" -gt 0 ] && [ "$now" -ge "$last_ts" ]; then
-		elapsed=$((now - last_ts))
+	if [ "$last_ts" -gt 0 ] && [ $((now - last_ts)) -lt "$MIN_SAMPLE_GAP" ]; then
+		return 2
 	fi
 
 	current_file="${dir}/.current.$$"
@@ -426,10 +481,10 @@ update_bucket() {
 
 	if [ ! -s "$current_file" ]; then
 		rm -f "$current_file" "$delta_file"
-		return 0
+		return 3
 	fi
 
-	build_delta_tsv "$current_file" "$raw_path" "$delta_file" "$elapsed"
+	build_delta_tsv "$current_file" "$raw_path" "$delta_file"
 
 	bucket_ts=$((now - (now % BUCKET_SECONDS)))
 	bucket_path="$(bucket_file "$dir" "$bucket_ts")"
@@ -439,7 +494,8 @@ update_bucket() {
 
 	mv "$current_file" "$raw_path"
 	rm -f "$delta_file"
-	printf '%s\n' "$now" > "$state_path"
+	write_atomic_line "$now" "$state_path"
+	return 0
 }
 
 emit_stats_json() {
@@ -451,9 +507,9 @@ local dir = arg[1]
 local now = tonumber(arg[2]) or 0
 
 local periods = {
-	["1h"] = 3600,
-	["24h"] = 86400,
-	["7d"] = 604800
+	{ key = "1h", seconds = 3600, rows = {}, earliest = 0 },
+	{ key = "24h", seconds = 86400, rows = {}, earliest = 0 },
+	{ key = "7d", seconds = 604800, rows = {}, earliest = 0 }
 }
 
 local function read_tsv(path)
@@ -499,43 +555,52 @@ local function list_bucket_files()
 	return files
 end
 
-local function build_period(window)
-	local cutoff = now - window
-	local acc = {}
-	local earliest = 0
+local function add_rows(acc, rows)
+	for key, item in pairs(rows) do
+		local row = acc[key]
+		if not row then
+			row = {
+				key = key,
+				mac = item.mac or "",
+				ip = item.ip or "",
+				rx = 0,
+				tx = 0
+			}
+			acc[key] = row
+		end
 
-	for _, file in ipairs(list_bucket_files()) do
-		if file.ts >= cutoff then
-			if earliest == 0 or file.ts < earliest then
-				earliest = file.ts
-			end
+		if row.ip == "" and item.ip ~= "" then
+			row.ip = item.ip
+		end
 
-			local rows = read_tsv(file.path)
-			for key, item in pairs(rows) do
-				local row = acc[key]
-				if not row then
-					row = {
-						key = key,
-						mac = item.mac or "",
-						ip = item.ip or "",
-						rx = 0,
-						tx = 0
-					}
-					acc[key] = row
-				end
+		row.rx = (row.rx or 0) + (item.rx or 0)
+		row.tx = (row.tx or 0) + (item.tx or 0)
+	end
+end
 
-				if row.ip == "" and item.ip ~= "" then
-					row.ip = item.ip
-				end
-
-				row.rx = (row.rx or 0) + (item.rx or 0)
-				row.tx = (row.tx or 0) + (item.tx or 0)
+local files = list_bucket_files()
+for _, file in ipairs(files) do
+	local matching = {}
+	for _, period in ipairs(periods) do
+		if file.ts >= now - period.seconds then
+			matching[#matching + 1] = period
+			if period.earliest == 0 or file.ts < period.earliest then
+				period.earliest = file.ts
 			end
 		end
 	end
 
+	if #matching > 0 then
+		local rows = read_tsv(file.path)
+		for _, period in ipairs(matching) do
+			add_rows(period.rows, rows)
+		end
+	end
+end
+
+local function build_items(period)
 	local items = {}
-	for _, item in pairs(acc) do
+	for _, item in pairs(period.rows) do
 		items[#items + 1] = {
 			key = item.key,
 			mac = item.mac or "",
@@ -555,8 +620,8 @@ local function build_period(window)
 	end)
 
 	local coverage = 0
-	if earliest > 0 and now >= earliest then
-		coverage = now - earliest
+	if period.earliest > 0 and now >= period.earliest then
+		coverage = now - period.earliest
 	end
 
 	return items, coverage
@@ -585,11 +650,11 @@ local function emit_items(items)
 	end
 end
 
-local p1_items, p1_cov = build_period(periods["1h"])
-local p24_items, p24_cov = build_period(periods["24h"])
-local p7_items, p7_cov = build_period(periods["7d"])
+local p1_items, p1_cov = build_items(periods[1])
+local p24_items, p24_cov = build_items(periods[2])
+local p7_items, p7_cov = build_items(periods[3])
 
-io.write("{\"ok\":true,\"periods\":{")
+io.write("{\"ok\":true,\"generated_at\":", tostring(now), ",\"periods\":{")
 io.write("\"1h\":{\"coverage\":", tostring(p1_cov), ",\"items\":["); emit_items(p1_items); io.write("]},")
 io.write("\"24h\":{\"coverage\":", tostring(p24_cov), ",\"items\":["); emit_items(p24_items); io.write("]},")
 io.write("\"7d\":{\"coverage\":", tostring(p7_cov), ",\"items\":["); emit_items(p7_items); io.write("]}")
@@ -597,26 +662,69 @@ io.write("}}")
 LUA
 }
 
+refresh_stats_cache() {
+	local dir="$1"
+	local now="$2"
+	local cache_path tmp
+
+	cache_path="$(stats_cache_file "$dir")"
+	tmp="${cache_path}.new.$$"
+	emit_stats_json "$dir" "$now" > "$tmp"
+	mv "$tmp" "$cache_path"
+}
+
+emit_empty_stats_json() {
+	local now="$1"
+
+	printf '{"ok":true,"generated_at":%s,"periods":{"1h":{"coverage":0,"items":[]},"24h":{"coverage":0,"items":[]},"7d":{"coverage":0,"items":[]}}}' "$now"
+}
+
 cmd_sample() {
-	local dir now
+	local dir now update_status
 
 	dir="$(choose_state_dir)"
-	ensure_state_version "$dir"
 	now="$(current_epoch)"
-	update_bucket "$dir" "$now"
+
+	if ! acquire_writer_lock "$now"; then
+		printf '{"ok":true,"sampled_at":%s,"skipped":true,"reason":"writer_busy"}\n' "$now"
+		return 0
+	fi
+
+	ensure_state_version "$dir"
+	update_status=0
+	update_bucket "$dir" "$now" || update_status=$?
 	prune_buckets "$dir" "$now"
-	printf '{"ok":true,"sampled_at":%s}\n' "$now"
+	refresh_stats_cache "$dir" "$now"
+
+	case "$update_status" in
+		0)
+			printf '{"ok":true,"sampled_at":%s}\n' "$now"
+			;;
+		2)
+			printf '{"ok":true,"sampled_at":%s,"skipped":true,"reason":"sample_gap"}\n' "$now"
+			;;
+		*)
+			printf '{"ok":false,"sampled_at":%s,"error":"source_unavailable"}\n' "$now"
+			return 1
+			;;
+	esac
 }
 
 cmd_stats() {
-	local dir now
+	local dir now version cache_path
 
 	dir="$(choose_state_dir)"
-	ensure_state_version "$dir"
 	now="$(current_epoch)"
-	update_bucket "$dir" "$now"
-	prune_buckets "$dir" "$now"
-	emit_stats_json "$dir" "$now"
+	version="$(cat "$(state_version_file "$dir")" 2>/dev/null || true)"
+	cache_path="$(stats_cache_file "$dir")"
+
+	if [ "$version" != "$STATE_VERSION" ]; then
+		emit_empty_stats_json "$now"
+	elif [ -s "$cache_path" ]; then
+		cat "$cache_path"
+	else
+		emit_stats_json "$dir" "$now"
+	fi
 }
 
 case "${1:-stats}" in

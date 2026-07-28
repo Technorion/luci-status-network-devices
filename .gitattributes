@@ -1,5 +1,21 @@
+* text=auto
+
+.gitattributes text eol=lf
+.gitignore text eol=lf
 *.sh text eol=lf
+*.py text eol=lf
 *.js text eol=lf
 *.json text eol=lf
+*.sha256 text eol=lf
+*.mk text eol=lf
+Makefile text eol=lf
 *.md text eol=lf
-*.py text eol=lf
+*.lua text eol=lf
+*.init text eol=lf
+*.po text eol=lf
+*.pot text eol=lf
+*.svg text eol=lf
+sdk/luci-status-network-devices/root/etc/init.d/* text eol=lf
+
+*.lmo binary
+*.png binary

@@ -1,8 +1,59 @@
 #!/bin/sh
 
 set -e
+umask 077
 
-. /usr/share/libubox/jshn.sh
+JSHN_HELPER="${NETWORK_DEVICES_JSHN_HELPER:-/usr/share/libubox/jshn.sh}"
+. "$JSHN_HELPER"
+
+CONTEXT_HELPER="${NETWORK_DEVICES_CONTEXT_HELPER:-/usr/libexec/network-devices/context.sh}"
+. "$CONTEXT_HELPER"
+
+CACHE_DIR="${NETWORK_DEVICES_ASIC_CACHE_DIR:-/tmp/network_devices_asic}"
+CACHE_FILE="$CACHE_DIR/discovery.json"
+CACHE_TIMESTAMP="$CACHE_DIR/discovery.generated_at"
+CACHE_LOCK="$CACHE_DIR/discovery.lock"
+CACHE_TTL="${NETWORK_DEVICES_ASIC_CACHE_TTL:-300}"
+CACHE_LOCK_TIMEOUT="${NETWORK_DEVICES_ASIC_LOCK_TIMEOUT:-120}"
+SCAN_TMP_ROOT="${NETWORK_DEVICES_ASIC_SCAN_TMP_ROOT:-/tmp}"
+
+cache_number() {
+	local value="${1:-}"
+	local fallback="${2:-0}"
+
+	case "$value" in
+		''|*[!0-9]*) printf '%s\n' "$fallback" ;;
+		*) printf '%s\n' "$value" ;;
+	esac
+}
+
+cache_is_fresh() {
+	local file="${1:-}"
+	local timestamp_file="${2:-}"
+	local ttl now generated_at age
+
+	ttl="$(cache_number "${3:-}" 300)"
+	[ -f "$file" ] || return 1
+	[ -f "$timestamp_file" ] || return 1
+	generated_at="$(cat "$timestamp_file" 2>/dev/null || printf '0')"
+	generated_at="$(cache_number "$generated_at" 0)"
+	now="$(date +%s)"
+	age=$((now - generated_at))
+	[ "$age" -ge 0 ] && [ "$age" -lt "$ttl" ]
+}
+
+cache_lock_is_stale() {
+	local lock="${1:-}"
+	local timeout now started_at age
+
+	timeout="$(cache_number "${2:-}" 120)"
+	[ -d "$lock" ] || return 1
+	started_at="$(cat "$lock/started_at" 2>/dev/null || printf '0')"
+	started_at="$(cache_number "$started_at" 0)"
+	now="$(date +%s)"
+	age=$((now - started_at))
+	[ "$age" -lt 0 ] || [ "$age" -ge "$timeout" ]
+}
 
 http_get() {
 	local url="${1:-}"
@@ -78,7 +129,7 @@ mac_for_ip() {
 
 	[ -n "$ip" ] || return 0
 	{
-		ip neigh show dev br-lan 2>/dev/null || ip neigh show 2>/dev/null || true
+		nd_neighbor_lines
 	} | awk -v target="$ip" '
 		$1 == target {
 			for (i = 1; i <= NF; i++) {
@@ -94,7 +145,7 @@ mac_for_ip() {
 
 candidate_ips() {
 	{
-		(ip neigh show dev br-lan 2>/dev/null || ip neigh show 2>/dev/null || true) | awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ && / lladdr / { print $1 }'
+		nd_neighbor_lines | awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ && / lladdr / { print $1 }'
 		awk '{ print $3 }' /tmp/dhcp.leases 2>/dev/null || true
 	} | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -Ev '^(0|127|169)\.' | sort -u
 }
@@ -216,13 +267,35 @@ probe_one() {
 	return 0
 }
 
-scan() {
+prune_stale_scan_dirs() {
+	local candidate owner
+
+	for candidate in "$SCAN_TMP_ROOT"/network-devices-asic.*; do
+		[ -d "$candidate" ] || continue
+		owner="$(cat "$candidate/.owner" 2>/dev/null || true)"
+		case "$owner" in
+			''|*[!0-9]*) ;;
+			*)
+				kill -0 "$owner" 2>/dev/null && continue
+				;;
+		esac
+		rm -rf "$candidate"
+	done
+}
+
+scan() (
 	local ip tmp_dir rows_file running ip_out mac name model source confidence firmware ip_file
 
-	tmp_dir="/tmp/network-devices-asic.$$"
+	mkdir -p "$SCAN_TMP_ROOT"
+	chmod 700 "$SCAN_TMP_ROOT" 2>/dev/null || true
+	prune_stale_scan_dirs
+	tmp_dir="$(mktemp -d "$SCAN_TMP_ROOT/network-devices-asic.XXXXXX")"
+	chmod 700 "$tmp_dir"
+	printf '%s\n' "$$" > "$tmp_dir/.owner"
 	rows_file="$tmp_dir/.rows.tsv"
-	mkdir -p "$tmp_dir"
-	trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
+	SCAN_ACTIVE_TMP="$tmp_dir"
+	trap 'rm -rf "$SCAN_ACTIVE_TMP"' EXIT
+	trap 'exit 1' HUP INT TERM
 	: > "$rows_file"
 
 	running=0
@@ -250,11 +323,71 @@ scan() {
 	done < "$rows_file"
 	json_close_array
 	json_dump
+)
+
+refresh_cache() (
+	local owner="${1:-}"
+	local saved_owner
+
+	[ -n "$owner" ] || return 1
+	[ -d "$CACHE_LOCK" ] || return 1
+	saved_owner="$(cat "$CACHE_LOCK/owner" 2>/dev/null || true)"
+	[ "$saved_owner" = "$owner" ] || return 1
+
+	ASIC_REFRESH_TMP="$CACHE_DIR/.discovery.${owner}.tmp"
+	ASIC_REFRESH_TIMESTAMP_TMP="$CACHE_DIR/.discovery_timestamp.${owner}.tmp"
+	trap 'rm -f "$ASIC_REFRESH_TMP" "$ASIC_REFRESH_TIMESTAMP_TMP"; rm -rf "$CACHE_LOCK"' EXIT
+	trap 'exit 1' HUP INT TERM
+	scan > "$ASIC_REFRESH_TMP"
+	[ -s "$ASIC_REFRESH_TMP" ]
+	printf '%s\n' "$(date +%s)" > "$ASIC_REFRESH_TIMESTAMP_TMP"
+	mv -f "$ASIC_REFRESH_TMP" "$CACHE_FILE"
+	mv -f "$ASIC_REFRESH_TIMESTAMP_TMP" "$CACHE_TIMESTAMP"
+	trap - EXIT HUP INT TERM
+	rm -rf "$CACHE_LOCK"
+)
+
+start_cache_refresh() {
+	local owner
+
+	mkdir -p "$CACHE_DIR"
+	chmod 700 "$CACHE_DIR"
+	cache_is_fresh "$CACHE_FILE" "$CACHE_TIMESTAMP" "$CACHE_TTL" && return 0
+
+	if [ -d "$CACHE_LOCK" ] && cache_lock_is_stale "$CACHE_LOCK" "$CACHE_LOCK_TIMEOUT"; then
+		rm -rf "$CACHE_LOCK"
+	fi
+
+	mkdir "$CACHE_LOCK" 2>/dev/null || return 0
+	owner="$$"
+	printf '%s\n' "$owner" > "$CACHE_LOCK/owner"
+	printf '%s\n' "$(date +%s)" > "$CACHE_LOCK/started_at"
+	if ! start-stop-daemon -S -b -x "$0" -- cache-refresh "$owner"; then
+		rm -rf "$CACHE_LOCK"
+		return 1
+	fi
+}
+
+read_cache() {
+	mkdir -p "$CACHE_DIR"
+	chmod 700 "$CACHE_DIR"
+	if [ -s "$CACHE_FILE" ]; then
+		cat "$CACHE_FILE"
+	else
+		printf '{"ok":true,"devices":[]}\n'
+	fi
+	start_cache_refresh
 }
 
 case "${1:-scan}" in
 	scan|"")
 		scan
+	;;
+	cache)
+		read_cache
+	;;
+	cache-refresh)
+		refresh_cache "${2:-}"
 	;;
 	*)
 		json_init

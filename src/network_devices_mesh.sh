@@ -6,23 +6,29 @@ set -e
 umask 077
 
 CONFIG_PKG="network_devices"
+CREDENTIALS_PKG="network_devices_credentials"
 TMPDIR_BASE="${TMPDIR:-/tmp}/network_devices_mesh"
 CACHE_FILE="$TMPDIR_BASE/probe_cache.json"
 CACHE_TTL="${NETWORK_DEVICES_MESH_CACHE_TTL:-60}"
+NODE_CACHE_DIR="$TMPDIR_BASE/node_cache"
+NODE_PROBE_PARALLELISM="${NETWORK_DEVICES_MESH_PARALLELISM:-2}"
+NODE_PROBE_TIMEOUT="${NETWORK_DEVICES_MESH_NODE_TIMEOUT:-35}"
 IFNAMES_CACHE_FILE="$TMPDIR_BASE/ifname_cache.tsv"
 IFNAMES_FULL_STAMP="$TMPDIR_BASE/ifname_full_scan.stamp"
 IFNAMES_FULL_SCAN_INTERVAL="${NETWORK_DEVICES_MESH_IFNAME_FULL_SCAN_INTERVAL:-300}"
-ASSOC_CANDIDATE_IFNAMES="${NETWORK_DEVICES_MESH_ASSOC_IFNAMES:-phy0-ap0 phy1-ap0 wlan0 wlan1 ra0 rai0 wl0-ap0 wl1-ap0}"
+ASSOC_FALLBACK_IFNAMES="${NETWORK_DEVICES_MESH_ASSOC_IFNAMES:-}"
 LOCK_DIR="$TMPDIR_BASE/probe.lock"
-KEEP_PASSWORD_SENTINEL="__network_devices_keep_password__"
-EXISTING_MESH_CONFIG=""
 IFNAMES_CACHE_TMP=""
 IFNAMES_FULL_REFRESH=0
 PROTOCOL_CACHE_TMP=""
+PROBE_WORK_DIR=""
 OPENWRT_SCHEME=""
 KEENETIC_AUTH_STATUS=""
 KEENETIC_AUTH_OK=0
 KEENETIC_AUTH_ERROR=""
+CONTEXT_HELPER="/usr/libexec/network-devices/context.sh"
+
+. "$CONTEXT_HELPER"
 
 mkdir -p "$TMPDIR_BASE"
 
@@ -31,12 +37,56 @@ canon_mac() {
 	local first rest canon_first
 
 	mac="$(printf '%s' "$mac" | tr A-Z a-z)"
-	[ -n "$mac" ] || return 1
+	case "$mac" in
+		[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
+		*) return 1 ;;
+	esac
 
 	first="${mac%%:*}"
 	rest="${mac#*:}"
 	canon_first="$(printf '%02x' "$((0x$first & 0xfd))")"
 	printf '%s:%s\n' "$canon_first" "$rest"
+}
+
+credential_id() {
+	local key="${1:-}"
+	local mesh_mac="${2:-}"
+	local ip="${3:-}"
+	local mac compact
+
+	mac="$(canon_mac "$key" 2>/dev/null || true)"
+	[ -n "$mac" ] || mac="$(canon_mac "$mesh_mac" 2>/dev/null || true)"
+	if [ -n "$mac" ]; then
+		compact="$(printf '%s' "$mac" | tr -d ':')"
+		printf 'node_%s\n' "$compact"
+		return 0
+	fi
+
+	if printf '%s\n' "$ip" | awk -F. '
+		NF != 4 { exit 1 }
+		{
+			for (i = 1; i <= 4; i++) {
+				if ($i !~ /^[0-9]+$/ || $i < 0 || $i > 255)
+					exit 1
+			}
+		}
+	'; then
+		printf 'ip_%s\n' "$(printf '%s' "$ip" | tr '.' '_')"
+		return 0
+	fi
+
+	return 1
+}
+
+read_repeater_password() {
+	local key="${1:-}"
+	local mesh_mac="${2:-}"
+	local ip="${3:-}"
+	local sid
+
+	sid="$(credential_id "$key" "$mesh_mac" "$ip" 2>/dev/null || true)"
+	[ -n "$sid" ] || return 1
+	uci -q get "${CREDENTIALS_PKG}.${sid}.password" 2>/dev/null
 }
 
 kbps_to_mbit() {
@@ -107,7 +157,7 @@ discover_ip_by_mesh_mac() {
 			best_ip="$ip"
 		fi
 	done <<EOF
-$(ip neigh show dev br-lan 2>/dev/null || true)
+$(nd_neighbor_lines)
 EOF
 
 	[ "$best_score" -ge 30 ] && printf '%s\n' "$best_ip"
@@ -279,7 +329,7 @@ tplink_newui_login() {
 }
 
 tplink_response_is_demo() {
-	grep -qi 'TP-Link_Test_Device\|172\.29\.85\.\|192\.168\.1\.11[0-9]' "$1" 2>/dev/null
+	grep -qi 'TP-Link_Test_Device\|实际使用中.*删除所有comments字段' "$1" 2>/dev/null
 }
 
 tplink_extract_macs() {
@@ -641,7 +691,9 @@ cached_assoc_ifnames() {
 assoc_ifnames_for_node() {
 	local key="$1"
 	local ip="$2"
-	local cached
+	local token="$3"
+	local scheme="${4:-https}"
+	local cached resp discovered
 
 	if [ "$IFNAMES_FULL_REFRESH" != "1" ]; then
 		cached="$(cached_assoc_ifnames "$key" "$ip")"
@@ -651,7 +703,22 @@ assoc_ifnames_for_node() {
 		fi
 	fi
 
-	printf '%s\n' "$ASSOC_CANDIDATE_IFNAMES"
+	resp="$(remote_luci_wireless_devices "$ip" "$token" "$scheme")"
+	discovered="$(printf '%s' "$resp" | jsonfilter -q -s "$resp" -e '@.result[1].*.interfaces[*].ifname' 2>/dev/null | nd_unique_words || true)"
+	if [ -z "$discovered" ]; then
+		resp="$(remote_iwinfo_devices "$ip" "$token" "$scheme")"
+		discovered="$(printf '%s' "$resp" | jsonfilter -q -s "$resp" -e '@.result[1].devices[*]' 2>/dev/null | nd_unique_words || true)"
+	fi
+	if [ -z "$discovered" ]; then
+		resp="$(remote_wireless_status "$ip" "$token" "$scheme")"
+		discovered="$(printf '%s' "$resp" | jsonfilter -q -s "$resp" -e '@.result[1].*.interfaces[*].ifname' 2>/dev/null | nd_unique_words || true)"
+	fi
+	if [ -n "$discovered" ]; then
+		printf '%s\n' "$discovered"
+		return 0
+	fi
+
+	printf '%s\n' "$ASSOC_FALLBACK_IFNAMES"
 }
 
 record_assoc_ifnames() {
@@ -820,6 +887,75 @@ remote_assoclist() {
 	rm -f "$body_file"
 }
 
+remote_iwinfo_devices() {
+	local ip="$1"
+	local token="$2"
+	local scheme="${3:-https}"
+	local body_file="$TMPDIR_BASE/iwinfo-devices.$$.json"
+
+	json_init
+	json_add_string jsonrpc "2.0"
+	json_add_int id 1
+	json_add_string method "call"
+	json_add_array params
+	json_add_string "" "$token"
+	json_add_string "" "iwinfo"
+	json_add_string "" "devices"
+	json_add_object ""
+	json_close_object
+	json_close_array
+	json_dump > "$body_file"
+
+	json_call_scheme "$ip" "$body_file" "$scheme"
+	rm -f "$body_file"
+}
+
+remote_luci_wireless_devices() {
+	local ip="$1"
+	local token="$2"
+	local scheme="${3:-https}"
+	local body_file="$TMPDIR_BASE/luci-wireless-devices.$$.json"
+
+	json_init
+	json_add_string jsonrpc "2.0"
+	json_add_int id 1
+	json_add_string method "call"
+	json_add_array params
+	json_add_string "" "$token"
+	json_add_string "" "luci-rpc"
+	json_add_string "" "getWirelessDevices"
+	json_add_object ""
+	json_close_object
+	json_close_array
+	json_dump > "$body_file"
+
+	json_call_scheme "$ip" "$body_file" "$scheme"
+	rm -f "$body_file"
+}
+
+remote_wireless_status() {
+	local ip="$1"
+	local token="$2"
+	local scheme="${3:-https}"
+	local body_file="$TMPDIR_BASE/wireless-status.$$.json"
+
+	json_init
+	json_add_string jsonrpc "2.0"
+	json_add_int id 1
+	json_add_string method "call"
+	json_add_array params
+	json_add_string "" "$token"
+	json_add_string "" "network.wireless"
+	json_add_string "" "status"
+	json_add_object ""
+	json_close_object
+	json_close_array
+	json_dump > "$body_file"
+
+	json_call_scheme "$ip" "$body_file" "$scheme"
+	rm -f "$body_file"
+}
+
 remote_hosthints() {
 	local ip="$1"
 	local token="$2"
@@ -864,79 +1000,6 @@ remote_system_board() {
 
 	json_call_scheme "$ip" "$body_file" "$scheme"
 	rm -f "$body_file"
-}
-
-decode_save_payload() {
-	local payload="$1"
-
-	case "$payload" in
-		\{*) printf '%s' "$payload"; return 0 ;;
-	esac
-
-	[ -n "$payload" ] || return 1
-
-	if command -v base64 >/dev/null 2>&1; then
-		printf '%s' "$payload" | base64 -d 2>/dev/null && return 0
-	fi
-
-	if command -v openssl >/dev/null 2>&1; then
-		printf '%s' "$payload" | openssl base64 -d -A 2>/dev/null && return 0
-	fi
-
-	return 1
-}
-
-find_existing_mesh_option() {
-	local lookup_key="${1:-}"
-	local lookup_ip="${2:-}"
-	local lookup_mac="${3:-}"
-	local option_name="${4:-password}"
-
-	lookup_key="$(printf '%s' "$lookup_key" | tr A-Z a-z)"
-	lookup_mac="$(printf '%s' "$lookup_mac" | tr A-Z a-z)"
-
-	printf '%s\n' "$EXISTING_MESH_CONFIG" | awk -v lookup_key="$lookup_key" -v lookup_ip="$lookup_ip" -v lookup_mac="$lookup_mac" -v option_name="$option_name" '
-	function trimq(s) {
-		sub(/^'\''/, "", s)
-		sub(/'\''$/, "", s)
-		return s
-	}
-	/^network_devices\.[^.]+=mesh_node$/ {
-		sec = $0
-		sub(/^network_devices\./, "", sec)
-		sub(/=.*/, "", sec)
-		mesh[sec] = 1
-		next
-	}
-	/^network_devices\.[^.]+\.(key|mesh_mac|ip|password|api|scheme)=/ {
-		lhs = $0
-		val = $0
-		sub(/=.*/, "", lhs)
-		sub(/^[^=]*=/, "", val)
-		sub(/^network_devices\./, "", lhs)
-		split(lhs, parts, ".")
-		sec = parts[1]
-		opt = parts[2]
-		data[sec, opt] = trimq(val)
-		next
-	}
-	END {
-		for (sec in mesh) {
-			key = tolower(data[sec, "key"])
-			mac = tolower(data[sec, "mesh_mac"])
-			ip = data[sec, "ip"]
-			if ((lookup_key != "" && (key == lookup_key || mac == lookup_key)) ||
-				(lookup_mac != "" && mac == lookup_mac) ||
-				(lookup_ip != "" && ip == lookup_ip)) {
-				print data[sec, option_name]
-				exit
-			}
-		}
-	}'
-}
-
-find_existing_mesh_password() {
-	find_existing_mesh_option "$1" "$2" "$3" password
 }
 
 pick_remote_name() {
@@ -1168,12 +1231,13 @@ probe_one_node() {
 	key="$(uci -q get "${CONFIG_PKG}.${section}.key" 2>/dev/null || true)"
 	ip="$(uci -q get "${CONFIG_PKG}.${section}.ip" 2>/dev/null || true)"
 	user="$(uci -q get "${CONFIG_PKG}.${section}.username" 2>/dev/null || true)"
-	pass="$(uci -q get "${CONFIG_PKG}.${section}.password" 2>/dev/null || true)"
 	name="$(uci -q get "${CONFIG_PKG}.${section}.name" 2>/dev/null || true)"
 	mesh_mac="$(uci -q get "${CONFIG_PKG}.${section}.mesh_mac" 2>/dev/null || true)"
 	saved_api="$(uci -q get "${CONFIG_PKG}.${section}.api" 2>/dev/null || true)"
 	saved_scheme="$(uci -q get "${CONFIG_PKG}.${section}.scheme" 2>/dev/null || true)"
 	[ -n "$ip" ] || ip="$(discover_ip_by_mesh_mac "$mesh_mac")"
+	pass="$(read_repeater_password "$key" "$mesh_mac" "$ip" 2>/dev/null || true)"
+	[ -n "$pass" ] || pass="$(uci -q get "${CONFIG_PKG}.${section}.password" 2>/dev/null || true)"
 	auth_ok=0
 	error=""
 	client_count=0
@@ -1368,7 +1432,7 @@ probe_one_node() {
 	json_add_probe_capabilities "openwrt-ubus" "OpenWrt" "openwrt" "$remote_model" "detected" "available" "real" 1 1 1 0 "ubus iwinfo assoclist"
 	record_probe_protocol "$section" "openwrt-ubus" "$saved_scheme"
 
-	assoc_ifnames="$(assoc_ifnames_for_node "$key" "$ip")"
+	assoc_ifnames="$(assoc_ifnames_for_node "$key" "$ip" "$token" "$saved_scheme")"
 	valid_ifnames=""
 
 	json_add_array clients
@@ -1422,105 +1486,319 @@ probe_one_node() {
 	json_close_object
 }
 
-save_nodes() {
-	local payload_arg="$1"
-	local payload_json
-	local sections section
-	local idxs idx section_name
-	local key mesh_mac ip name username password keep_password canon_key api scheme
-	local seen_keys=" "
-
-	payload_json="$(decode_save_payload "$payload_arg" 2>/dev/null || true)"
-	if [ -z "$payload_json" ]; then
-		json_init
-		json_add_boolean ok 0
-		json_add_string error "payload_decode_failed"
-		json_dump
-		return 1
-	fi
-
-	json_load "$payload_json" 2>/dev/null || {
-		json_init
-		json_add_boolean ok 0
-		json_add_string error "invalid_payload"
-		json_dump
-		return 1
-	}
-	json_select nodes 2>/dev/null || {
-		json_init
-		json_add_boolean ok 0
-		json_add_string error "invalid_payload"
-		json_dump
-		return 1;
-	}
-
-	EXISTING_MESH_CONFIG="$(uci -q show "$CONFIG_PKG" 2>/dev/null || true)"
-	while uci -q delete "${CONFIG_PKG}.@mesh_node[0]" 2>/dev/null; do :; done
-
-	json_get_keys idxs
-	for idx in $idxs; do
-		json_select "$idx"
-		key=""
-		mesh_mac=""
-		ip=""
-		name=""
-		username=""
-		password=""
-		keep_password=""
-		api=""
-		scheme=""
-		json_get_var key key
-		json_get_var mesh_mac meshMac
-		json_get_var ip ip
-		json_get_var name name
-		json_get_var username username
-		json_get_var password password
-		json_get_var keep_password keepPassword
-		json_select ..
-
-		[ -n "$mesh_mac" ] || continue
-		canon_key="$(canon_mac "$mesh_mac" 2>/dev/null || true)"
-		[ -n "$canon_key" ] || canon_key="$key"
-		case "$seen_keys" in
-			*" ${canon_key} "*) continue ;;
-		esac
-		seen_keys="${seen_keys}${canon_key} "
-		case "$keep_password:$password" in
-			1:*|true:*|yes:*|*:"$KEEP_PASSWORD_SENTINEL")
-				password="$(find_existing_mesh_password "$canon_key" "$ip" "$mesh_mac")"
-			;;
-		esac
-		api="$(find_existing_mesh_option "$canon_key" "$ip" "$mesh_mac" api)"
-		scheme="$(find_existing_mesh_option "$canon_key" "$ip" "$mesh_mac" scheme)"
-		section_name="$(uci -q add "$CONFIG_PKG" mesh_node)"
-		uci -q set "${CONFIG_PKG}.${section_name}.key=$canon_key"
-		uci -q set "${CONFIG_PKG}.${section_name}.mesh_mac=$(printf '%s' "$mesh_mac" | tr A-Z a-z)"
-		[ -n "$ip" ] && uci -q set "${CONFIG_PKG}.${section_name}.ip=$ip"
-		[ -n "$name" ] && uci -q set "${CONFIG_PKG}.${section_name}.name=$name"
-		[ -n "$username" ] && uci -q set "${CONFIG_PKG}.${section_name}.username=$username"
-		[ -n "$password" ] && uci -q set "${CONFIG_PKG}.${section_name}.password=$password"
-		if valid_probe_api "$api"; then
-			uci -q set "${CONFIG_PKG}.${section_name}.api=$api"
-			[ -n "$scheme" ] && uci -q set "${CONFIG_PKG}.${section_name}.scheme=$scheme"
-		fi
-	done
-
-	uci -q commit "$CONFIG_PKG" 2>/dev/null || true
-	EXISTING_MESH_CONFIG=""
-	rm -f "$CACHE_FILE" "$IFNAMES_CACHE_FILE" "$IFNAMES_FULL_STAMP" 2>/dev/null || true
-	start_probe_refresh >/dev/null 2>&1 || true
-
-	json_init
-	json_add_boolean ok 1
-	json_dump
-}
-
 file_mtime() {
 	local file="$1"
 
 	date -r "$file" +%s 2>/dev/null && return 0
 	stat -c %Y "$file" 2>/dev/null && return 0
 	printf '0\n'
+}
+
+normalize_probe_limits() {
+	case "$NODE_PROBE_PARALLELISM" in
+		''|*[!0-9]*) NODE_PROBE_PARALLELISM=2 ;;
+	esac
+	[ "$NODE_PROBE_PARALLELISM" -ge 1 ] 2>/dev/null || NODE_PROBE_PARALLELISM=1
+	[ "$NODE_PROBE_PARALLELISM" -le 4 ] 2>/dev/null || NODE_PROBE_PARALLELISM=4
+
+	case "$NODE_PROBE_TIMEOUT" in
+		''|*[!0-9]*) NODE_PROBE_TIMEOUT=35 ;;
+	esac
+	[ "$NODE_PROBE_TIMEOUT" -ge 10 ] 2>/dev/null || NODE_PROBE_TIMEOUT=10
+	[ "$NODE_PROBE_TIMEOUT" -le 90 ] 2>/dev/null || NODE_PROBE_TIMEOUT=90
+}
+
+valid_probe_section() {
+	printf '%s\n' "${1:-}" |
+		grep -Eq '^(@mesh_node\[[0-9]+\]|[A-Za-z0-9_]+)$'
+}
+
+probe_cache_id() {
+	local section="${1:-}"
+	local key mesh_mac ip id
+
+	valid_probe_section "$section" || return 1
+	key="$(uci -q get "${CONFIG_PKG}.${section}.key" 2>/dev/null || true)"
+	mesh_mac="$(uci -q get "${CONFIG_PKG}.${section}.mesh_mac" 2>/dev/null || true)"
+	ip="$(uci -q get "${CONFIG_PKG}.${section}.ip" 2>/dev/null || true)"
+	id="$(credential_id "$key" "$mesh_mac" "$ip" 2>/dev/null || true)"
+	if [ -z "$id" ]; then
+		id="$(printf '%s' "$section" | sed 's/[^A-Za-z0-9_]/_/g')"
+	fi
+	printf '%s\n' "$id"
+}
+
+node_cache_file() {
+	local section="${1:-}"
+	local id
+
+	id="$(probe_cache_id "$section")" || return 1
+	printf '%s/%s.json\n' "$NODE_CACHE_DIR" "$id"
+}
+
+probe_worker_file() {
+	local section="${1:-}"
+	local suffix="${2:-json}"
+	local id
+
+	id="$(probe_cache_id "$section")" || return 1
+	case "$suffix" in
+		json|ifnames|protocol) ;;
+		*) return 1 ;;
+	esac
+	printf '%s/%s.%s\n' "$PROBE_WORK_DIR" "$id" "$suffix"
+}
+
+probe_node_worker() {
+	local section="${1:-}"
+	local owner_pid="${2:-}"
+	local full_refresh="${3:-0}"
+	local output tmp
+
+	valid_probe_section "$section" || return 1
+	case "$owner_pid" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+
+	PROBE_WORK_DIR="$TMPDIR_BASE/work.${owner_pid}"
+	[ -d "$PROBE_WORK_DIR" ] || return 1
+	[ "$(cat "$PROBE_WORK_DIR/owner" 2>/dev/null || true)" = "$owner_pid" ] || return 1
+	kill -0 "$owner_pid" 2>/dev/null || return 1
+
+	output="$(probe_worker_file "$section" json)"
+	IFNAMES_CACHE_TMP="$(probe_worker_file "$section" ifnames)"
+	PROTOCOL_CACHE_TMP="$(probe_worker_file "$section" protocol)"
+	IFNAMES_FULL_REFRESH="$full_refresh"
+	: > "$IFNAMES_CACHE_TMP"
+	: > "$PROTOCOL_CACHE_TMP"
+
+	json_init
+	json_add_array probes
+	probe_one_node "$section"
+	json_close_array
+	json_add_int generated_at "$(date +%s 2>/dev/null || printf '0')"
+	json_add_int cache_ttl "$CACHE_TTL"
+
+	tmp="${output}.$$"
+	json_dump > "$tmp"
+	chmod 600 "$tmp" 2>/dev/null || true
+	mv "$tmp" "$output"
+}
+
+write_probe_worker_failure() {
+	local section="$1"
+	local output="$2"
+	local key ip user pass name mesh_mac api scheme tmp
+
+	key="$(uci -q get "${CONFIG_PKG}.${section}.key" 2>/dev/null || true)"
+	ip="$(uci -q get "${CONFIG_PKG}.${section}.ip" 2>/dev/null || true)"
+	user="$(uci -q get "${CONFIG_PKG}.${section}.username" 2>/dev/null || true)"
+	name="$(uci -q get "${CONFIG_PKG}.${section}.name" 2>/dev/null || true)"
+	mesh_mac="$(uci -q get "${CONFIG_PKG}.${section}.mesh_mac" 2>/dev/null || true)"
+	api="$(uci -q get "${CONFIG_PKG}.${section}.api" 2>/dev/null || true)"
+	scheme="$(uci -q get "${CONFIG_PKG}.${section}.scheme" 2>/dev/null || true)"
+	pass="$(read_repeater_password "$key" "$mesh_mac" "$ip" 2>/dev/null || true)"
+
+	json_init
+	json_add_array probes
+	json_add_object ""
+	json_add_string key "$key"
+	json_add_string ip "$ip"
+	json_add_string name "$name"
+	json_add_string mesh_mac "$mesh_mac"
+	json_add_string username "$user"
+	json_add_password_state "$pass"
+	json_add_string api "$api"
+	json_add_string scheme "$scheme"
+	json_add_boolean auth_ok 0
+	json_add_string error "probe_worker_failed"
+	json_add_credentials_status "error" 0 "probe_worker_failed"
+	json_add_probe_capabilities "$api" "$(api_vendor "$api")" "$(api_family "$api")" "" "not_checked" "probe_worker_failed" "none" 0 0 0 0 ""
+	json_add_int client_count 0
+	json_close_object
+	json_close_array
+	json_add_int generated_at "$(date +%s 2>/dev/null || printf '0')"
+	json_add_int cache_ttl "$CACHE_TTL"
+
+	tmp="${output}.$$"
+	json_dump > "$tmp"
+	chmod 600 "$tmp" 2>/dev/null || true
+	mv "$tmp" "$output"
+}
+
+valid_node_cache() {
+	local file="$1"
+
+	[ -s "$file" ] || return 1
+	jsonfilter -q -i "$file" -e '@.generated_at' >/dev/null 2>&1 || return 1
+	jsonfilter -q -i "$file" -e '@.probes[0]' >/dev/null 2>&1 || return 1
+}
+
+finalize_probe_worker() {
+	local section="$1"
+	local worker_ok="$2"
+	local output cache status
+
+	output="$(probe_worker_file "$section" json)"
+	cache="$(node_cache_file "$section")"
+	status="fresh"
+
+	if [ "$worker_ok" = "1" ] && valid_node_cache "$output"; then
+		chmod 600 "$output" 2>/dev/null || true
+		mv "$output" "$cache"
+	else
+		status="failed"
+		write_probe_worker_failure "$section" "$output"
+		mv "$output" "$cache"
+	fi
+
+	[ -s "$(probe_worker_file "$section" ifnames)" ] &&
+		cat "$(probe_worker_file "$section" ifnames)" >> "$IFNAMES_CACHE_TMP"
+	[ -s "$(probe_worker_file "$section" protocol)" ] &&
+		cat "$(probe_worker_file "$section" protocol)" >> "$PROTOCOL_CACHE_TMP"
+	printf '%s\t%s\n' "$section" "$status" >> "$PROBE_WORK_DIR/results.tsv"
+}
+
+reap_probe_workers() {
+	local active_file="$1"
+	local next_file="${active_file}.next"
+	local pid section worker_ok
+
+	: > "$next_file"
+	while IFS='	' read -r pid section; do
+		[ -n "$pid" ] || continue
+		if kill -0 "$pid" 2>/dev/null; then
+			printf '%s\t%s\n' "$pid" "$section" >> "$next_file"
+			continue
+		fi
+
+		worker_ok=0
+		if wait "$pid" 2>/dev/null; then
+			worker_ok=1
+		fi
+		finalize_probe_worker "$section" "$worker_ok"
+	done < "$active_file"
+	mv "$next_file" "$active_file"
+}
+
+active_probe_workers() {
+	local active_file="$1"
+
+	awk 'NF { count++ } END { print count + 0 }' "$active_file" 2>/dev/null
+}
+
+launch_probe_worker() {
+	local section="$1"
+	local owner_pid="$2"
+	local full_refresh="$3"
+	local active_file="$4"
+	local pid
+
+	if command -v timeout >/dev/null 2>&1; then
+		timeout "$NODE_PROBE_TIMEOUT" "$0" probe-node "$section" "$owner_pid" "$full_refresh" >/dev/null 2>&1 &
+	else
+		"$0" probe-node "$section" "$owner_pid" "$full_refresh" >/dev/null 2>&1 &
+	fi
+	pid=$!
+	printf '%s\t%s\n' "$pid" "$section" >> "$active_file"
+}
+
+wait_for_probe_slot() {
+	local active_file="$1"
+
+	while [ "$(active_probe_workers "$active_file")" -ge "$NODE_PROBE_PARALLELISM" ]; do
+		sleep 1
+		reap_probe_workers "$active_file"
+	done
+}
+
+wait_for_all_probe_workers() {
+	local active_file="$1"
+
+	while [ "$(active_probe_workers "$active_file")" -gt 0 ]; do
+		sleep 1
+		reap_probe_workers "$active_file"
+	done
+}
+
+probe_result_status() {
+	local section="$1"
+
+	awk -F '\t' -v section="$section" '$1 == section { status = $2 } END { print status }' \
+		"$PROBE_WORK_DIR/results.tsv" 2>/dev/null
+}
+
+join_json_lines() {
+	local file="$1"
+
+	awk '
+		NF {
+			if (count++)
+				printf ","
+			printf "%s", $0
+		}
+	' "$file"
+}
+
+assemble_probe_json() {
+	local sections="$1"
+	local probes_file="$PROBE_WORK_DIR/probes.jsonl"
+	local meta_file="$PROBE_WORK_DIR/node-cache.jsonl"
+	local section cache probe generated status key ip
+
+	: > "$probes_file"
+	: > "$meta_file"
+
+	for section in $sections; do
+		cache="$(node_cache_file "$section")"
+		if ! valid_node_cache "$cache"; then
+			write_probe_worker_failure "$section" "$cache"
+		fi
+
+		probe="$(jsonfilter -q -i "$cache" -e '@.probes[0]' 2>/dev/null || true)"
+		generated="$(jsonfilter -q -i "$cache" -e '@.generated_at' 2>/dev/null || printf '0')"
+		status="$(probe_result_status "$section")"
+		[ -n "$status" ] || status="cached"
+		key="$(printf '%s' "$probe" | jsonfilter -q -s "$probe" -e '@.key' 2>/dev/null || true)"
+		ip="$(printf '%s' "$probe" | jsonfilter -q -s "$probe" -e '@.ip' 2>/dev/null || true)"
+
+		printf '%s\n' "$probe" >> "$probes_file"
+		json_init
+		json_add_string section "$section"
+		json_add_string key "$key"
+		json_add_string ip "$ip"
+		json_add_int generated_at "${generated:-0}"
+		json_add_string status "$status"
+		json_dump >> "$meta_file"
+		printf '\n' >> "$meta_file"
+	done
+
+	printf '{"probes":['
+	join_json_lines "$probes_file"
+	printf '],"node_cache":['
+	join_json_lines "$meta_file"
+	printf '],"generated_at":%s,"cache_ttl":%s}\n' \
+		"$(date +%s 2>/dev/null || printf '0')" "$CACHE_TTL"
+}
+
+prune_node_caches() {
+	local sections="$1"
+	local cache section id current_ids=""
+
+	for section in $sections; do
+		id="$(probe_cache_id "$section" 2>/dev/null || true)"
+		[ -n "$id" ] && current_ids="${current_ids} ${id}"
+	done
+	current_ids="${current_ids} "
+
+	for cache in "$NODE_CACHE_DIR"/*.json; do
+		[ -e "$cache" ] || continue
+		id="$(basename "$cache" .json)"
+		case "$current_ids" in
+			*" $id "*) ;;
+			*) rm -f "$cache" ;;
+		esac
+	done
 }
 
 probe_cache_stale() {
@@ -1535,7 +1813,7 @@ probe_cache_stale() {
 }
 
 empty_probe_json() {
-	printf '{"probes":[],"generated_at":0,"cache_ttl":%s,"cache_status":"refreshing"}\n' "$CACHE_TTL"
+	printf '{"probes":[],"node_cache":[],"generated_at":0,"cache_ttl":%s,"cache_status":"refreshing"}\n' "$CACHE_TTL"
 }
 
 emit_probe_cache() {
@@ -1555,7 +1833,18 @@ emit_probe_cache() {
 }
 
 generate_probe_json() {
-	local sections section
+	local sections section active_file
+
+	normalize_probe_limits
+	mkdir -p "$NODE_CACHE_DIR"
+	chmod 700 "$NODE_CACHE_DIR" 2>/dev/null || true
+
+	PROBE_WORK_DIR="$TMPDIR_BASE/work.$$"
+	rm -rf "$PROBE_WORK_DIR"
+	mkdir -p "$PROBE_WORK_DIR"
+	chmod 700 "$PROBE_WORK_DIR"
+	printf '%s\n' "$$" > "$PROBE_WORK_DIR/owner"
+	chmod 600 "$PROBE_WORK_DIR/owner"
 
 	if ifname_full_scan_due; then
 		IFNAMES_FULL_REFRESH=1
@@ -1567,19 +1856,17 @@ generate_probe_json() {
 	PROTOCOL_CACHE_TMP="$TMPDIR_BASE/protocol_cache.$$"
 	: > "$IFNAMES_CACHE_TMP"
 	: > "$PROTOCOL_CACHE_TMP"
-
-	json_init
-	json_add_array probes
+	: > "$PROBE_WORK_DIR/results.tsv"
+	active_file="$PROBE_WORK_DIR/active.tsv"
+	: > "$active_file"
 
 	sections="$(uci -q show "$CONFIG_PKG" 2>/dev/null | sed -n "s/^${CONFIG_PKG}\\.\\([^.=]*\\)=mesh_node$/\\1/p" || true)"
 	for section in $sections; do
-		probe_one_node "$section"
+		valid_probe_section "$section" || continue
+		wait_for_probe_slot "$active_file"
+		launch_probe_worker "$section" "$$" "$IFNAMES_FULL_REFRESH" "$active_file"
 	done
-
-	json_close_array
-	json_add_int generated_at "$(date +%s 2>/dev/null || printf '0')"
-	json_add_int cache_ttl "$CACHE_TTL"
-	json_dump
+	wait_for_all_probe_workers "$active_file"
 	apply_detected_protocols
 
 	if [ -s "$IFNAMES_CACHE_TMP" ]; then
@@ -1592,10 +1879,14 @@ generate_probe_json() {
 	else
 		rm -f "$IFNAMES_CACHE_TMP" 2>/dev/null || true
 	fi
+
+	prune_node_caches "$sections"
+	assemble_probe_json "$sections"
 }
 
 cleanup_probe_lock() {
 	cleanup_probe_temps
+	[ -n "$PROBE_WORK_DIR" ] && rm -rf "$PROBE_WORK_DIR" 2>/dev/null || true
 	rm -rf "$LOCK_DIR" 2>/dev/null || true
 	trap - EXIT INT TERM
 }
@@ -1612,6 +1903,7 @@ run_probe_refresh() {
 		return 0
 	fi
 
+	PROBE_WORK_DIR="$TMPDIR_BASE/work.$$"
 	trap cleanup_probe_lock EXIT INT TERM
 	json="$(generate_probe_json)"
 	if [ -n "$json" ]; then
@@ -1649,15 +1941,14 @@ probe_cached() {
 
 main() {
 	local action="${1:-probe}"
-	local payload_b64="${2:-}"
 
 	case "$action" in
-		save)
-			save_nodes "$payload_b64"
-		;;
+		probe-node)
+			probe_node_worker "${2:-}" "${3:-}" "${4:-0}"
+			;;
 		probe-refresh|probe-run|probe-sync)
 			run_probe_refresh
-		;;
+			;;
 		detect|probe-detect)
 			run_probe_refresh
 		;;
@@ -1665,9 +1956,16 @@ main() {
 			start_probe_refresh >/dev/null 2>&1 || true
 			probe_cached
 		;;
-		probe|*)
+		probe)
 			probe_cached
-		;;
+			;;
+		*)
+			json_init
+			json_add_boolean ok 0
+			json_add_string error "unknown_action"
+			json_dump
+			return 1
+			;;
 	esac
 }
 

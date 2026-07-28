@@ -19,7 +19,10 @@
 - `src/` - исходники LuCI-страницы, helper-скриптов и ACL/menu.
 - `packaging/build_ipk.py` - актуальная сборка OpenWrt IPK.
 - `packaging/export_sdk_package.py` - экспорт `src/` в SDK-layout.
+- `packaging/release_manifest.py` - единая ревизия и манифест состава.
+- `packaging/verify_release.py` - сверка исходников и готового IPK.
 - `sdk/luci-status-network-devices/` - SDK-layout для совместимости.
+- `release/` - каноническая версия, зарегистрированные отпечатки и сгенерированный манифест.
 - `dist/` - готовые локальные артефакты сборки.
 
 APK-сборка для этого модуля отключена. Файл `packaging/build_apk.py` оставлен только как явная защита от случайного запуска старого пути.
@@ -50,7 +53,16 @@ python .\packaging\build_ipk.py
 - `dist/luci-status-network-devices_<version>_all.ipk`
 - `dist/luci-status-network-devices_<version>_all.ipk.sha256`
 
-Для текущей ревизии R34 версия должна быть `1.0.4-r34`.
+Текущая ревизия берётся только из `release/revision.json`. Для текущего набора файлов это R50 (`1.0.4-r50`); перед сборкой Python-сборщик проверяет, что этому номеру соответствует зарегистрированный отпечаток.
+
+При изменении устанавливаемых файлов:
+
+1. увеличить номер в `release/revision.json`;
+2. выполнить `python .\packaging\release_manifest.py --write`;
+3. выполнить `python .\packaging\release_manifest.py` и тесты;
+4. только после этого собирать IPK.
+
+Повторное использование существующей ревизии для другого набора файлов и присвоение одного набора двум ревизиям блокируются.
 
 ## Установка
 
@@ -71,13 +83,28 @@ opkg install /tmp/luci-status-network-devices_<version>_all.ipk
 
 ```powershell
 node --check .\src\network_devices.js
-python .\packaging\build_ipk.py --version 1.0.4-r34
+python .\packaging\release_manifest.py
+python .\packaging\verify_release.py
+python .\tests\run_all.py
 ```
 
-На роутере перед установкой:
+Функциональная проверка истории трафика выполняется на OpenWrt, где доступны
+`lua` и `luci.jsonc`:
 
 ```sh
-opkg --noaction install /tmp/luci-status-network-devices_1.0.4-r34_all.ipk
+sh /tmp/test_traffic_history_openwrt.sh /usr/libexec/network-devices/traffic_history.sh
+```
+
+Проверка уже собранного пакета:
+
+```powershell
+python .\packaging\verify_release.py --ipk .\dist\luci-status-network-devices_<version>_all.ipk
+```
+
+Проверка установленного набора на роутере:
+
+```sh
+/usr/libexec/network-devices/release.sh status
 ```
 
 ## Примечания
